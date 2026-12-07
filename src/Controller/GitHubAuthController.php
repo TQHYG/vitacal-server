@@ -39,7 +39,7 @@ final class GitHubAuthController
 
         $redirectUri = $this->config->get(
             'GITHUB_REDIRECT_URI',
-            rtrim($this->config->get('APP_URL', 'https://psvcal.tqhyg.net'), '/') . '/auth/github/callback'
+            rtrim($this->config->get('APP_URL', 'https://vitacal.tqhyg.net'), '/') . '/auth/github/callback'
         );
 
         $url = 'https://github.com/login/oauth/authorize?' . http_build_query([

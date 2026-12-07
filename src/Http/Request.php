@@ -54,7 +54,12 @@ final class Request
         $postParams = $_POST;
         if ($postParams === [] && $rawBody !== '') {
             $contentType = strtolower($headers['content-type'] ?? '');
-            if (str_contains($contentType, 'application/x-www-form-urlencoded')) {
+            $trimmedBody = ltrim($rawBody);
+            $looksLikeJsonOrXml = $trimmedBody !== '' && in_array($trimmedBody[0], ['{', '[', '<'], true);
+            if (
+                str_contains($contentType, 'application/x-www-form-urlencoded')
+                || ($contentType === '' && !$looksLikeJsonOrXml && str_contains($rawBody, '='))
+            ) {
                 parse_str($rawBody, $parsed);
                 if (is_array($parsed)) {
                     $postParams = $parsed;

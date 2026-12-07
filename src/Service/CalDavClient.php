@@ -24,7 +24,7 @@ final class CalDavClient
             'connect_timeout' => 10.0,
             'http_errors' => false,
             'headers' => [
-                'User-Agent' => 'PSVCal/1.0 (+https://psvcal.tqhyg.net)',
+                'User-Agent' => 'VitaCal/1.0 (+https://vitacal.tqhyg.net)',
             ],
         ]);
     }

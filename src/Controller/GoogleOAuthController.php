@@ -45,11 +45,21 @@ final class GoogleOAuthController
 
         if ($this->isExpired((string) $session['expires_at']) || $session['status'] === 'expired') {
             $this->markPairingExpired((int) $session['id']);
+            $retryQuery = array_filter([
+                'redirect_uri' => (string) ($session['redirect_uri'] ?? ''),
+                'response_type' => 'code',
+                'client_id' => (string) ($session['client_id'] ?? ''),
+                'scope' => (string) ($session['scope'] ?? ''),
+                'state' => (string) ($session['state'] ?? ''),
+                'access_type' => 'offline',
+            ], static fn (string $v): bool => $v !== '');
+            $retryHref = $request->path() . ($retryQuery !== [] ? ('?' . http_build_query($retryQuery)) : '');
+
             return $this->renderVitaMessage(
                 '二维码已过期',
                 '配对二维码已超时，请重新发起登录或点击下方按钮重试。',
                 200,
-                '<p><a class="btn btn-primary" href="' . $this->e($request->path()) . '">重新生成二维码</a></p>'
+                '<p><a class="btn btn-primary" href="' . $this->e($retryHref) . '">重新生成二维码</a></p>'
             );
         }
 
@@ -114,7 +124,7 @@ final class GoogleOAuthController
             return new Response(400, 'Invalid token', ['Content-Type' => 'text/plain']);
         }
 
-        $pairUrl = rtrim($this->config->get('APP_URL', 'https://psvcal.tqhyg.net'), '/') . '/pair/' . $token;
+        $pairUrl = rtrim($this->config->get('APP_URL', 'https://vitacal.tqhyg.net'), '/') . '/pair/' . $token;
 
         $options = new QROptions([
             'outputType' => QROutputInterface::GDIMAGE_PNG,
@@ -135,21 +145,16 @@ final class GoogleOAuthController
 
     public function token(Request $request): Response
     {
-        $grantType = trim($request->post('grant_type'));
-        if ($grantType === '') {
-            $json = $request->jsonBody();
-            if (is_array($json) && isset($json['grant_type'])) {
-                $grantType = trim((string) $json['grant_type']);
-            }
-        }
+        $params = $this->extractTokenParams($request);
+        $grantType = trim((string) ($params['grant_type'] ?? ''));
 
         return match ($grantType) {
-            'authorization_code' => $this->handleAuthCodeGrant($request),
-            'refresh_token' => $this->handleRefreshTokenGrant($request),
+            'authorization_code' => $this->handleAuthCodeGrant($params),
+            'refresh_token' => $this->handleRefreshTokenGrant($params),
             default => Response::json([
                 'error' => 'unsupported_grant_type',
                 'error_description' => 'Unsupported grant_type: ' . $grantType,
-            ], 400),
+            ], 400, ['Pragma' => 'no-cache']),
         };
     }
 
@@ -160,30 +165,131 @@ final class GoogleOAuthController
             return Response::googleError(401, 'Missing access token.', 'authError');
         }
 
-        $stmt = $this->pdo->prepare(
-            'SELECT u.id, u.github_login, u.email, u.display_name
-             FROM oauth_tokens t
-             JOIN users u ON u.id = t.user_id
-             WHERE t.access_token = :tok AND t.revoked = 0
-             LIMIT 1'
-        );
-        $stmt->execute([':tok' => $accessToken]);
-        $user = $stmt->fetch();
-
-        if (!is_array($user)) {
+        $user = $this->findUserByAccessToken($accessToken);
+        if ($user === null) {
             return Response::googleError(401, 'Invalid credentials.', 'authError');
         }
 
-        $email = !empty($user['email'])
-            ? (string) $user['email']
-            : ((string) $user['github_login'] . '@users.psvcal.tqhyg.net');
+        $email = $this->resolveUserEmail($user);
+        $displayName = (string) ($user['display_name'] ?: $user['github_login']);
 
         return Response::json([
             'id' => (string) $user['id'],
+            'sub' => (string) $user['id'],
             'email' => $email,
             'verified_email' => true,
-            'name' => (string) ($user['display_name'] ?: $user['github_login']),
+            'email_verified' => true,
+            'name' => $displayName,
         ]);
+    }
+
+    /**
+     * Google OAuth 2.0 tokeninfo endpoint (/oauth2/v1..v3/tokeninfo, /tokeninfo).
+     */
+    public function tokeninfo(Request $request): Response
+    {
+        $params = $this->extractTokenParams($request);
+        $accessToken = trim((string) ($params['access_token'] ?? ''));
+        $idToken = trim((string) ($params['id_token'] ?? ''));
+
+        if ($accessToken === '' && $idToken === '') {
+            $bearer = $request->bearerToken();
+            if ($bearer !== null) {
+                $accessToken = $bearer;
+            }
+        }
+
+        if ($accessToken !== '') {
+            $stmt = $this->pdo->prepare(
+                'SELECT t.client_id, t.scope, t.expires_at, u.id, u.github_login, u.email, u.display_name
+                 FROM oauth_tokens t
+                 JOIN users u ON u.id = t.user_id
+                 WHERE t.access_token = :tok AND t.revoked = 0
+                 LIMIT 1'
+            );
+            $stmt->execute([':tok' => $accessToken]);
+            $row = $stmt->fetch();
+
+            if (!is_array($row)) {
+                return Response::json([
+                    'error' => 'invalid_token',
+                    'error_description' => 'Invalid Value',
+                ], 400);
+            }
+
+            $expTs = strtotime((string) $row['expires_at']);
+            $remaining = $expTs !== false ? max(0, $expTs - time()) : 0;
+            if ($remaining <= 0) {
+                return Response::json([
+                    'error' => 'invalid_token',
+                    'error_description' => 'Token expired',
+                ], 400);
+            }
+
+            $clientId = (string) ($row['client_id'] ?? '');
+            $email = $this->resolveUserEmail($row);
+
+            return Response::json([
+                'issued_to' => $clientId,
+                'audience' => $clientId,
+                'aud' => $clientId,
+                'azp' => $clientId,
+                'user_id' => (string) $row['id'],
+                'sub' => (string) $row['id'],
+                'scope' => $this->normalizeScope((string) ($row['scope'] ?? '')),
+                'expires_in' => $remaining,
+                'exp' => (string) ($expTs !== false ? $expTs : (time() + $remaining)),
+                'email' => $email,
+                'verified_email' => true,
+                'email_verified' => 'true',
+                'access_type' => 'offline',
+            ]);
+        }
+
+        if ($idToken !== '') {
+            $claims = $this->decodeIdTokenClaims($idToken);
+            if ($claims === null) {
+                return Response::json([
+                    'error' => 'invalid_token',
+                    'error_description' => 'Invalid id_token',
+                ], 400);
+            }
+            return Response::json($claims);
+        }
+
+        return Response::json([
+            'error' => 'invalid_request',
+            'error_description' => 'Either access_token or id_token is required.',
+        ], 400);
+    }
+
+    /**
+     * Google OAuth 2.0 token revocation endpoint (/o/oauth2/revoke, /revoke).
+     */
+    public function revoke(Request $request): Response
+    {
+        $params = $this->extractTokenParams($request);
+        $token = trim((string) ($params['token'] ?? ''));
+
+        if ($token === '') {
+            return Response::json([
+                'error' => 'invalid_request',
+                'error_description' => 'Missing token parameter.',
+            ], 400);
+        }
+
+        $stmt = $this->pdo->prepare(
+            'UPDATE oauth_tokens
+             SET revoked = 1, updated_at = :now
+             WHERE (access_token = :tok1 OR refresh_token = :tok2) AND revoked = 0'
+        );
+        $stmt->execute([
+            ':now' => Database::nowUtc(),
+            ':tok1' => $token,
+            ':tok2' => $token,
+        ]);
+
+        return Response::json([], 200);
     }
 
     /**
@@ -243,7 +349,7 @@ final class GoogleOAuthController
         $qrImgUrl = '/o/oauth2/qr?token=' . rawurlencode($token);
         $statusApiUrl = '/o/oauth2/status?pairing_token=' . rawurlencode($token)
             . '&auth_path=' . rawurlencode($authPath);
-        $pairUrl = rtrim($this->config->get('APP_URL', 'https://psvcal.tqhyg.net'), '/') . '/pair/' . $token;
+        $pairUrl = rtrim($this->config->get('APP_URL', 'https://vitacal.tqhyg.net'), '/') . '/pair/' . $token;
 
         $pendingCls = $status === 'pending' ? 'step step-active' : 'step';
         $scannedCls = $status === 'scanned' ? 'step step-active' : 'step';
@@ -491,25 +597,32 @@ final class GoogleOAuthController
         return Response::redirect($target, 302, $fallbackHtml);
     }
 
-    private function handleAuthCodeGrant(Request $request): Response
+    /**
+     * @param array<string, mixed> $params
+     */
+    private function handleAuthCodeGrant(array $params): Response
     {
-        $code = trim($request->post('code'));
+        $code = trim((string) ($params['code'] ?? ''));
         if ($code === '') {
             return Response::json([
                 'error' => 'invalid_request',
                 'error_description' => 'Missing authorization code.',
-            ], 400);
+            ], 400, ['Pragma' => 'no-cache']);
         }
 
-        $stmt = $this->pdo->prepare('SELECT * FROM pairing_sessions WHERE auth_code = :code LIMIT 1');
-        $stmt->execute([':code' => $code]);
-        $session = $stmt->fetch();
+        $session = $this->findPairingByAuthCode($code);
+        if ($session === null && str_contains($code, '%')) {
+            $decodedCode = rawurldecode($code);
+            if ($decodedCode !== $code) {
+                $session = $this->findPairingByAuthCode($decodedCode);
+            }
+        }
 
-        if (!is_array($session) || $session['status'] !== 'approved' || empty($session['user_id'])) {
+        if ($session === null || $session['status'] !== 'approved' || empty($session['user_id'])) {
             return Response::json([
                 'error' => 'invalid_grant',
                 'error_description' => 'Invalid or already used authorization code.',
-            ], 400);
+            ], 400, ['Pragma' => 'no-cache']);
         }
 
         if ($this->isExpired((string) $session['expires_at'])) {
@@ -517,7 +630,7 @@ final class GoogleOAuthController
             return Response::json([
                 'error' => 'invalid_grant',
                 'error_description' => 'Authorization code expired.',
-            ], 400);
+            ], 400, ['Pragma' => 'no-cache']);
         }
 
         $now = Database::nowUtc();
@@ -525,6 +638,9 @@ final class GoogleOAuthController
         $expiresAt = gmdate('Y-m-d\TH:i:s\Z', time() + $ttl);
         $accessToken = 'ya29.psvcal_' . bin2hex(random_bytes(24));
         $refreshToken = '1//psvcal_' . bin2hex(random_bytes(24));
+        $rawScope = (string) ($session['scope'] ?? 'https://www.googleapis.com/auth/calendar');
+        $normalizedScope = $this->normalizeScope($rawScope);
+        $clientId = (string) ($session['client_id'] ?? ($params['client_id'] ?? ''));
 
         $this->pdo->beginTransaction();
         try {
@@ -541,10 +657,10 @@ final class GoogleOAuthController
             );
             $ins->execute([
                 ':uid' => (int) $session['user_id'],
-                ':cid' => $session['client_id'] ?? ($request->post('client_id') ?: null),
+                ':cid' => $clientId !== '' ? $clientId : null,
                 ':at' => $accessToken,
                 ':rt' => $refreshToken,
-                ':scope' => $session['scope'] ?? 'https://www.googleapis.com/auth/calendar',
+                ':scope' => $normalizedScope,
                 ':exp' => $expiresAt,
                 ':now' => $now,
             ]);
@@ -554,23 +670,35 @@ final class GoogleOAuthController
             throw $e;
         }
 
-        return Response::json([
+        $payload = [
             'access_token' => $accessToken,
             'token_type' => 'Bearer',
             'expires_in' => $ttl,
             'refresh_token' => $refreshToken,
-            'scope' => $session['scope'] ?? 'https://www.googleapis.com/auth/calendar',
-        ]);
+            'scope' => $normalizedScope,
+        ];
+
+        if ($this->scopeNeedsIdToken($normalizedScope)) {
+            $user = $this->findUserById((int) $session['user_id']);
+            if ($user !== null) {
+                $payload['id_token'] = $this->buildIdToken($user, $clientId, $accessToken, $ttl);
+            }
+        }
+
+        return Response::json($payload, 200, ['Pragma' => 'no-cache']);
     }
 
-    private function handleRefreshTokenGrant(Request $request): Response
+    /**
+     * @param array<string, mixed> $params
+     */
+    private function handleRefreshTokenGrant(array $params): Response
     {
-        $refreshToken = trim($request->post('refresh_token'));
+        $refreshToken = trim((string) ($params['refresh_token'] ?? ''));
         if ($refreshToken === '') {
             return Response::json([
                 'error' => 'invalid_request',
                 'error_description' => 'Missing refresh_token.',
-            ], 400);
+            ], 400, ['Pragma' => 'no-cache']);
         }
 
         $stmt = $this->pdo->prepare(
@@ -583,13 +711,14 @@ final class GoogleOAuthController
             return Response::json([
                 'error' => 'invalid_grant',
                 'error_description' => 'Refresh token is invalid or revoked.',
-            ], 400);
+            ], 400, ['Pragma' => 'no-cache']);
         }
 
         $ttl = max(300, $this->config->getInt('ACCESS_TOKEN_TTL_SECONDS', 3600));
         $now = Database::nowUtc();
         $expiresAt = gmdate('Y-m-d\TH:i:s\Z', time() + $ttl);
         $newAccessToken = 'ya29.psvcal_' . bin2hex(random_bytes(24));
+        $normalizedScope = $this->normalizeScope((string) ($row['scope'] ?? 'https://www.googleapis.com/auth/calendar'));
 
         $upd = $this->pdo->prepare(
             'UPDATE oauth_tokens SET access_token = :at, expires_at = :exp, updated_at = :now WHERE id = :id'
@@ -601,12 +730,238 @@ final class GoogleOAuthController
             ':id' => (int) $row['id'],
         ]);
 
-        return Response::json([
+        $payload = [
             'access_token' => $newAccessToken,
             'token_type' => 'Bearer',
             'expires_in' => $ttl,
-            'scope' => $row['scope'] ?? 'https://www.googleapis.com/auth/calendar',
-        ]);
+            'scope' => $normalizedScope,
+        ];
+
+        if ($this->scopeNeedsIdToken($normalizedScope)) {
+            $user = $this->findUserById((int) $row['user_id']);
+            if ($user !== null) {
+                $payload['id_token'] = $this->buildIdToken(
+                    $user,
+                    (string) ($row['client_id'] ?? ''),
+                    $newAccessToken,
+                    $ttl
+                );
+            }
+        }
+
+        return Response::json($payload, 200, ['Pragma' => 'no-cache']);
+    }
+
+    /**
+     * Extracts OAuth parameters from form body, raw form fallback, JSON body, or query string.
+     *
+     * @return array<string, mixed>
+     */
+    private function extractTokenParams(Request $request): array
+    {
+        $params = $request->queryParams();
+
+        $raw = trim($request->rawBody());
+        if ($raw !== '' && !str_starts_with($raw, '{') && !str_starts_with($raw, '[') && str_contains($raw, '=')) {
+            parse_str($raw, $parsedRaw);
+            if (is_array($parsedRaw)) {
+                $params = array_merge($params, $parsedRaw);
+            }
+        }
+
+        $json = $request->jsonBody();
+        if (is_array($json)) {
+            $params = array_merge($params, $json);
+        }
+
+        $post = $request->postParams();
+        if ($post !== []) {
+            $params = array_merge($params, $post);
+        }
+
+        return $params;
+    }
+
+    /**
+     * Expands short Google OAuth2 scopes (e.g. "email") to canonical Google scope strings.
+     */
+    private function normalizeScope(string $rawScope): string
+    {
+        $tokens = preg_split('/\s+/', trim($rawScope)) ?: [];
+        $out = [];
+        $hasIdentity = false;
+
+        foreach ($tokens as $tok) {
+            if ($tok === '') {
+                continue;
+            }
+            if ($tok === 'email') {
+                $tok = 'https://www.googleapis.com/auth/userinfo.email';
+                $hasIdentity = true;
+            } elseif ($tok === 'profile') {
+                $tok = 'https://www.googleapis.com/auth/userinfo.profile';
+                $hasIdentity = true;
+            } elseif (
+                $tok === 'openid'
+                || $tok === 'https://www.googleapis.com/auth/userinfo.email'
+                || $tok === 'https://www.googleapis.com/auth/userinfo.profile'
+            ) {
+                $hasIdentity = true;
+            }
+            if (!in_array($tok, $out, true)) {
+                $out[] = $tok;
+            }
+        }
+
+        if ($out === []) {
+            $out[] = 'https://www.googleapis.com/auth/calendar';
+        }
+        if ($hasIdentity && !in_array('openid', $out, true)) {
+            $out[] = 'openid';
+        }
+
+        return implode(' ', $out);
+    }
+
+    private function scopeNeedsIdToken(string $scope): bool
+    {
+        $tokens = preg_split('/\s+/', trim($scope)) ?: [];
+        foreach ($tokens as $tok) {
+            if (in_array($tok, [
+                'openid',
+                'email',
+                'profile',
+                'https://www.googleapis.com/auth/userinfo.email',
+                'https://www.googleapis.com/auth/userinfo.profile',
+            ], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Builds a Google-compatible OIDC ID Token JWT containing email and identity claims.
+     *
+     * @param array<string, mixed> $user
+     */
+    private function buildIdToken(array $user, string $clientId, string $accessToken, int $ttl): string
+    {
+        $now = time();
+        $atHashBytes = substr(hash('sha256', $accessToken, true), 0, 16);
+        $header = [
+            'alg' => 'HS256',
+            'typ' => 'JWT',
+        ];
+        $claims = [
+            'iss' => 'https://accounts.google.com',
+            'azp' => $clientId,
+            'aud' => $clientId,
+            'sub' => (string) $user['id'],
+            'email' => $this->resolveUserEmail($user),
+            'email_verified' => true,
+            'at_hash' => $this->base64UrlEncode($atHashBytes),
+            'iat' => $now,
+            'exp' => $now + $ttl,
+        ];
+
+        $h64 = $this->base64UrlEncode(json_encode($header, JSON_UNESCAPED_SLASHES) ?: '{}');
+        $p64 = $this->base64UrlEncode(json_encode($claims, JSON_UNESCAPED_SLASHES) ?: '{}');
+        $signingInput = $h64 . '.' . $p64;
+        $secret = $this->config->get('APP_ENC_KEY', 'vitacal-default-jwt-key');
+        $sig = hash_hmac('sha256', $signingInput, $secret, true);
+
+        return $signingInput . '.' . $this->base64UrlEncode($sig);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function decodeIdTokenClaims(string $idToken): ?array
+    {
+        $parts = explode('.', $idToken);
+        if (count($parts) !== 3) {
+            return null;
+        }
+        $secret = $this->config->get('APP_ENC_KEY', 'vitacal-default-jwt-key');
+        $expected = $this->base64UrlEncode(hash_hmac('sha256', $parts[0] . '.' . $parts[1], $secret, true));
+        if (!hash_equals($expected, $parts[2])) {
+            return null;
+        }
+        $payloadJson = $this->base64UrlDecode($parts[1]);
+        if ($payloadJson === null) {
+            return null;
+        }
+        $claims = json_decode($payloadJson, true);
+        return is_array($claims) ? $claims : null;
+    }
+
+    private function base64UrlEncode(string $data): string
+    {
+        return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+    }
+
+    private function base64UrlDecode(string $data): ?string
+    {
+        $padded = strtr($data, '-_', '+/');
+        $rem = strlen($padded) % 4;
+        if ($rem > 0) {
+            $padded .= str_repeat('=', 4 - $rem);
+        }
+        $decoded = base64_decode($padded, true);
+        return $decoded === false ? null : $decoded;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function findUserById(int $userId): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT id, github_login, email, display_name FROM users WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => $userId]);
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function findUserByAccessToken(string $accessToken): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT u.id, u.github_login, u.email, u.display_name
+             FROM oauth_tokens t
+             JOIN users u ON u.id = t.user_id
+             WHERE t.access_token = :tok AND t.revoked = 0
+             LIMIT 1'
+        );
+        $stmt->execute([':tok' => $accessToken]);
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : null;
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     */
+    private function resolveUserEmail(array $user): string
+    {
+        if (!empty($user['email'])) {
+            return (string) $user['email'];
+        }
+        $appHost = parse_url($this->config->get('APP_URL', 'https://vitacal.tqhyg.net'), PHP_URL_HOST);
+        $domain = is_string($appHost) && $appHost !== '' ? $appHost : 'vitacal.tqhyg.net';
+        return (string) $user['github_login'] . '@users.' . $domain;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function findPairingByAuthCode(string $code): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM pairing_sessions WHERE auth_code = :code LIMIT 1');
+        $stmt->execute([':code' => $code]);
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : null;
     }
 
     /**

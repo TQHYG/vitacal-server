@@ -327,15 +327,23 @@ final class WebUiController
         }
 
         $authCode = '4/psvcal_' . bin2hex(random_bytes(24));
+        $now = Database::nowUtc();
+        $codeExpiresAt = gmdate('Y-m-d\TH:i:s\Z', time() + 300);
+        $currentExpTs = strtotime((string) ($session['expires_at'] ?? ''));
+        $newExpiresAt = ($currentExpTs !== false && $currentExpTs > time() + 300)
+            ? (string) $session['expires_at']
+            : $codeExpiresAt;
+
         $upd = $this->pdo->prepare(
             'UPDATE pairing_sessions
-             SET status = "approved", user_id = :uid, auth_code = :code, updated_at = :now
+             SET status = "approved", user_id = :uid, auth_code = :code, expires_at = :exp, updated_at = :now
              WHERE id = :id'
         );
         $upd->execute([
             ':uid' => (int) $user['id'],
             ':code' => $authCode,
-            ':now' => Database::nowUtc(),
+            ':exp' => $newExpiresAt,
+            ':now' => $now,
             ':id' => (int) $session['id'],
         ]);
 

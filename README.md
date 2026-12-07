@@ -1,6 +1,6 @@
-# psvcal-server
+# vitacal-server
 
-PHP 8.2+ protocol bridge server (`https://psvcal.tqhyg.net`) translating PS Vita's native Google Calendar sync (OAuth 2.0 + Google Calendar API v3) to CalDAV (read/write) and ICS/Webcal (read-only) upstreams.
+PHP 8.2+ protocol bridge server (`https://vitacal.tqhyg.net`) translating PS Vita's native Google Calendar sync (OAuth 2.0 + Google Calendar API v3) to CalDAV (read/write) and ICS/Webcal (read-only) upstreams.
 
 ## Features
 

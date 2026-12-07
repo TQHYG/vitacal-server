@@ -92,6 +92,20 @@ try {
     $router->get('/oauth2/v1/userinfo', [$googleOAuth, 'userinfo']);
     $router->get('/oauth2/v2/userinfo', [$googleOAuth, 'userinfo']);
     $router->get('/oauth2/v3/userinfo', [$googleOAuth, 'userinfo']);
+    $router->get('/userinfo/v2/me', [$googleOAuth, 'userinfo']);
+    $router->get('/v1/userinfo', [$googleOAuth, 'userinfo']);
+    $router->get('/oauth2/v1/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->get('/oauth2/v2/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->get('/oauth2/v3/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->get('/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->post('/oauth2/v1/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->post('/oauth2/v2/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->post('/oauth2/v3/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->post('/tokeninfo', [$googleOAuth, 'tokeninfo']);
+    $router->post('/o/oauth2/revoke', [$googleOAuth, 'revoke']);
+    $router->get('/o/oauth2/revoke', [$googleOAuth, 'revoke']);
+    $router->post('/revoke', [$googleOAuth, 'revoke']);
+    $router->get('/revoke', [$googleOAuth, 'revoke']);
 
     // --- Google Calendar API v3 Bridge ---
     $router->get('/calendar/v3/users/me/calendarList', [$googleCalendar, 'calendarList']);

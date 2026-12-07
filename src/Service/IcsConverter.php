@@ -127,8 +127,8 @@ final class IcsConverter
             'summary' => isset($vevent->SUMMARY) ? (string) $vevent->SUMMARY : '(No title)',
             'description' => isset($vevent->DESCRIPTION) ? (string) $vevent->DESCRIPTION : '',
             'location' => isset($vevent->LOCATION) ? (string) $vevent->LOCATION : '',
-            'creator' => ['email' => $calendarId . '@psvcal.tqhyg.net'],
-            'organizer' => ['email' => $calendarId . '@psvcal.tqhyg.net', 'self' => true],
+            'creator' => ['email' => $calendarId . '@vitacal.tqhyg.net'],
+            'organizer' => ['email' => $calendarId . '@vitacal.tqhyg.net', 'self' => true],
             'start' => $start,
             'end' => $end,
             'iCalUID' => $uid,
@@ -153,7 +153,7 @@ final class IcsConverter
         $uid = $forcedUid
             ?? (is_string($googleEvent['iCalUID'] ?? null) && $googleEvent['iCalUID'] !== ''
                 ? $googleEvent['iCalUID']
-                : bin2hex(random_bytes(16)) . '@psvcal.tqhyg.net');
+                : bin2hex(random_bytes(16)) . '@vitacal.tqhyg.net');
 
         $vcal = new VCalendar([
             'PRODID' => '-//PSVCal//PS Vita Calendar Bridge//EN',
