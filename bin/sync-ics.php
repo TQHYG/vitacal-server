@@ -25,7 +25,7 @@ $force = array_key_exists('force', $options);
 
 $config = new Config($baseDir);
 $database = new Database($config);
-$syncService = new IcsSyncService($database->pdo(), new CalDavClient());
+$syncService = new IcsSyncService($database->connection(), new CalDavClient());
 
 $startedAt = Database::nowUtc();
 fwrite(STDOUT, sprintf("[%s] Starting ICS subscription sync%s%s\n",

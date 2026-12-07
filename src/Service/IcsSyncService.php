@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace PsvCal\Service;
 
-use PDO;
+use Doctrine\DBAL\ArrayParameterType;
+use Doctrine\DBAL\Connection;
 use PsvCal\Database;
 use RuntimeException;
 use Sabre\VObject\Component\VCalendar;
@@ -17,7 +18,7 @@ use Sabre\VObject\Reader;
 final class IcsSyncService
 {
     public function __construct(
-        private PDO $pdo,
+        private Connection $db,
         private CalDavClient $calDavClient
     ) {
     }
@@ -29,18 +30,23 @@ final class IcsSyncService
      */
     public function syncAllEnabled(?int $onlyUpstreamId = null, bool $force = false): array
     {
+        $qb = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('upstreams')
+            ->where('type = :type')
+            ->andWhere('enabled = :enabled')
+            ->setParameter('type', 'ics')
+            ->setParameter('enabled', 1);
+
         if ($onlyUpstreamId !== null) {
-            $stmt = $this->pdo->prepare(
-                'SELECT * FROM upstreams WHERE id = :id AND type = "ics" AND enabled = 1 LIMIT 1'
-            );
-            $stmt->execute([':id' => $onlyUpstreamId]);
+            $qb->andWhere('id = :id')
+                ->setParameter('id', $onlyUpstreamId)
+                ->setMaxResults(1);
         } else {
-            $stmt = $this->pdo->query(
-                'SELECT * FROM upstreams WHERE type = "ics" AND enabled = 1 ORDER BY id ASC'
-            );
+            $qb->orderBy('id', 'ASC');
         }
 
-        $upstreams = $stmt !== false ? $stmt->fetchAll() : [];
+        $upstreams = $qb->executeQuery()->fetchAllAssociative();
         $results = [];
 
         foreach ($upstreams as $upstream) {
@@ -76,12 +82,14 @@ final class IcsSyncService
             );
 
             if ($resp['status'] === 304 && $existing !== null) {
-                $upd = $this->pdo->prepare(
-                    'UPDATE ics_cache
-                     SET last_fetched_at = :now, last_status = "not_modified", last_error = NULL, updated_at = :now
-                     WHERE upstream_id = :uid'
-                );
-                $upd->execute([':now' => $now, ':uid' => $upstreamId]);
+                $this->db->update('ics_cache', [
+                    'last_fetched_at' => $now,
+                    'last_status' => 'not_modified',
+                    'last_error' => null,
+                    'updated_at' => $now,
+                ], [
+                    'upstream_id' => $upstreamId,
+                ]);
 
                 return [
                     'upstream_id' => $upstreamId,
@@ -116,8 +124,7 @@ final class IcsSyncService
 
             // Touch upstream.updated_at if content hash changed so calendarList ETag updates
             if ($existing === null || ($existing['content_hash'] ?? '') !== $hash) {
-                $touch = $this->pdo->prepare('UPDATE upstreams SET updated_at = :now WHERE id = :id');
-                $touch->execute([':now' => $now, ':id' => $upstreamId]);
+                $this->db->update('upstreams', ['updated_at' => $now], ['id' => $upstreamId]);
             }
 
             return [
@@ -130,12 +137,14 @@ final class IcsSyncService
         } catch (\Throwable $e) {
             $errMsg = $e->getMessage();
             if ($existing !== null) {
-                $upd = $this->pdo->prepare(
-                    'UPDATE ics_cache
-                     SET last_fetched_at = :now, last_status = "error", last_error = :err, updated_at = :now
-                     WHERE upstream_id = :uid'
-                );
-                $upd->execute([':now' => $now, ':err' => $errMsg, ':uid' => $upstreamId]);
+                $this->db->update('ics_cache', [
+                    'last_fetched_at' => $now,
+                    'last_status' => 'error',
+                    'last_error' => $errMsg,
+                    'updated_at' => $now,
+                ], [
+                    'upstream_id' => $upstreamId,
+                ]);
             } else {
                 $this->saveCache($upstreamId, '', null, null, null, 0, $now, 'error', $errMsg);
             }
@@ -178,9 +187,15 @@ final class IcsSyncService
      */
     public function getCache(int $upstreamId): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM ics_cache WHERE upstream_id = :uid LIMIT 1');
-        $stmt->execute([':uid' => $upstreamId]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('ics_cache')
+            ->where('upstream_id = :uid')
+            ->setParameter('uid', $upstreamId)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -195,13 +210,14 @@ final class IcsSyncService
         if ($upstreamIds === []) {
             return [];
         }
-        $placeholders = implode(',', array_fill(0, count($upstreamIds), '?'));
-        $stmt = $this->pdo->prepare(
-            "SELECT upstream_id, event_count, last_fetched_at, last_status, last_error, updated_at
-             FROM ics_cache WHERE upstream_id IN ($placeholders)"
-        );
-        $stmt->execute(array_values($upstreamIds));
-        $rows = $stmt->fetchAll();
+
+        $rows = $this->db->createQueryBuilder()
+            ->select('upstream_id', 'event_count', 'last_fetched_at', 'last_status', 'last_error', 'updated_at')
+            ->from('ics_cache')
+            ->where('upstream_id IN (:ids)')
+            ->setParameter('ids', array_values($upstreamIds), ArrayParameterType::INTEGER)
+            ->executeQuery()
+            ->fetchAllAssociative();
 
         $map = [];
         foreach ($rows as $row) {
@@ -230,34 +246,25 @@ final class IcsSyncService
         string $status,
         ?string $error
     ): void {
+        $data = [
+            'raw_ics' => $rawIcs,
+            'etag' => $etag,
+            'last_modified' => $lastModified,
+            'content_hash' => $contentHash,
+            'event_count' => $eventCount,
+            'last_fetched_at' => $now,
+            'last_status' => $status,
+            'last_error' => $error,
+            'updated_at' => $now,
+        ];
+
         $existing = $this->getCache($upstreamId);
         if ($existing !== null) {
-            $stmt = $this->pdo->prepare(
-                'UPDATE ics_cache
-                 SET raw_ics = :ics, etag = :etag, last_modified = :lm, content_hash = :hash,
-                     event_count = :cnt, last_fetched_at = :now, last_status = :st,
-                     last_error = :err, updated_at = :now
-                 WHERE upstream_id = :uid'
-            );
-        } else {
-            $stmt = $this->pdo->prepare(
-                'INSERT INTO ics_cache
-                    (upstream_id, raw_ics, etag, last_modified, content_hash, event_count, last_fetched_at, last_status, last_error, updated_at)
-                 VALUES
-                    (:uid, :ics, :etag, :lm, :hash, :cnt, :now, :st, :err, :now)'
-            );
+            $this->db->update('ics_cache', $data, ['upstream_id' => $upstreamId]);
+            return;
         }
 
-        $stmt->execute([
-            ':uid' => $upstreamId,
-            ':ics' => $rawIcs,
-            ':etag' => $etag,
-            ':lm' => $lastModified,
-            ':hash' => $contentHash,
-            ':cnt' => $eventCount,
-            ':now' => $now,
-            ':st' => $status,
-            ':err' => $error,
-        ]);
+        $data['upstream_id'] = $upstreamId;
+        $this->db->insert('ics_cache', $data);
     }
 }

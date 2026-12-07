@@ -45,18 +45,18 @@ if (session_status() === PHP_SESSION_NONE && PHP_SAPI !== 'cli') {
 
 try {
     $database = new Database($config);
-    $pdo = $database->pdo();
+    $db = $database->connection();
     $crypto = new Crypto($config->get('APP_ENC_KEY', ''));
 
     $calDavClient = new CalDavClient();
     $icsConverter = new IcsConverter();
-    $icsSyncService = new IcsSyncService($pdo, $calDavClient);
-    $bridgeService = new CalendarBridgeService($pdo, $crypto, $calDavClient, $icsConverter, $icsSyncService);
+    $icsSyncService = new IcsSyncService($db, $calDavClient);
+    $bridgeService = new CalendarBridgeService($db, $crypto, $calDavClient, $icsConverter, $icsSyncService);
 
-    $googleOAuth = new GoogleOAuthController($config, $pdo);
-    $googleCalendar = new GoogleCalendarController($pdo, $bridgeService);
-    $githubAuth = new GitHubAuthController($config, $pdo);
-    $webUi = new WebUiController($pdo, $crypto, $icsSyncService);
+    $googleOAuth = new GoogleOAuthController($config, $db);
+    $googleCalendar = new GoogleCalendarController($db, $bridgeService);
+    $githubAuth = new GitHubAuthController($config, $db);
+    $webUi = new WebUiController($db, $crypto, $icsSyncService);
 
     $router = new Router();
 

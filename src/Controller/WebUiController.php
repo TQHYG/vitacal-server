@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace PsvCal\Controller;
 
-use PDO;
+use Doctrine\DBAL\Connection;
 use PsvCal\Database;
 use PsvCal\Http\Request;
 use PsvCal\Http\Response;
@@ -29,7 +29,7 @@ final class WebUiController
     ];
 
     public function __construct(
-        private PDO $pdo,
+        private Connection $db,
         private Crypto $crypto,
         private IcsSyncService $icsSyncService
     ) {
@@ -254,10 +254,13 @@ final class WebUiController
 
         // Immediately transition pending -> scanned so PS Vita UI updates to "已扫码"
         if ($session['status'] === 'pending') {
-            $upd = $this->pdo->prepare(
-                'UPDATE pairing_sessions SET status = "scanned", updated_at = :now WHERE id = :id AND status = "pending"'
-            );
-            $upd->execute([':now' => Database::nowUtc(), ':id' => (int) $session['id']]);
+            $this->db->update('pairing_sessions', [
+                'status' => 'scanned',
+                'updated_at' => Database::nowUtc(),
+            ], [
+                'id' => (int) $session['id'],
+                'status' => 'pending',
+            ]);
             $session['status'] = 'scanned';
         }
 
@@ -334,17 +337,14 @@ final class WebUiController
             ? (string) $session['expires_at']
             : $codeExpiresAt;
 
-        $upd = $this->pdo->prepare(
-            'UPDATE pairing_sessions
-             SET status = "approved", user_id = :uid, auth_code = :code, expires_at = :exp, updated_at = :now
-             WHERE id = :id'
-        );
-        $upd->execute([
-            ':uid' => (int) $user['id'],
-            ':code' => $authCode,
-            ':exp' => $newExpiresAt,
-            ':now' => $now,
-            ':id' => (int) $session['id'],
+        $this->db->update('pairing_sessions', [
+            'status' => 'approved',
+            'user_id' => (int) $user['id'],
+            'auth_code' => $authCode,
+            'expires_at' => $newExpiresAt,
+            'updated_at' => $now,
+        ], [
+            'id' => (int) $session['id'],
         ]);
 
         return Response::html($this->renderLayout(
@@ -391,38 +391,30 @@ final class WebUiController
         }
 
         $now = Database::nowUtc();
-        $newId = 0;
-        $this->pdo->beginTransaction();
-        try {
-            if ($isDefault === 1) {
-                $clr = $this->pdo->prepare('UPDATE upstreams SET is_default = 0 WHERE user_id = :uid');
-                $clr->execute([':uid' => $userId]);
-            }
+        $newId = $this->db->transactional(
+            function (Connection $db) use ($userId, $type, $name, $url, $username, $passwordEnc, $colorId, $bgColor, $isDefault, $now): int {
+                if ($isDefault === 1) {
+                    $db->update('upstreams', ['is_default' => 0], ['user_id' => $userId]);
+                }
 
-            $ins = $this->pdo->prepare(
-                'INSERT INTO upstreams
-                    (user_id, type, name, url, username, password_enc, color_id, background_color, is_default, enabled, created_at, updated_at)
-                 VALUES
-                    (:uid, :type, :name, :url, :user, :penc, :cid, :bg, :def, 1, :now, :now)'
-            );
-            $ins->execute([
-                ':uid' => $userId,
-                ':type' => $type,
-                ':name' => $name,
-                ':url' => $url,
-                ':user' => $type === 'caldav' && $username !== '' ? $username : null,
-                ':penc' => $passwordEnc,
-                ':cid' => $colorId,
-                ':bg' => $bgColor,
-                ':def' => $isDefault,
-                ':now' => $now,
-            ]);
-            $newId = (int) $this->pdo->lastInsertId();
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            $this->pdo->rollBack();
-            throw $e;
-        }
+                $db->insert('upstreams', [
+                    'user_id' => $userId,
+                    'type' => $type,
+                    'name' => $name,
+                    'url' => $url,
+                    'username' => $type === 'caldav' && $username !== '' ? $username : null,
+                    'password_enc' => $passwordEnc,
+                    'color_id' => $colorId,
+                    'background_color' => $bgColor,
+                    'is_default' => $isDefault,
+                    'enabled' => 1,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+
+                return (int) $db->lastInsertId();
+            }
+        );
 
         if ($type === 'ics' && $newId > 0) {
             $syncRes = $this->icsSyncService->syncUpstream([
@@ -454,11 +446,18 @@ final class WebUiController
             return Response::redirect('/');
         }
 
-        $stmt = $this->pdo->prepare(
-            'SELECT * FROM upstreams WHERE id = :id AND user_id = :uid AND type = "ics" LIMIT 1'
-        );
-        $stmt->execute([':id' => (int) ($params['id'] ?? 0), ':uid' => (int) $user['id']]);
-        $upstream = $stmt->fetch();
+        $upstream = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('upstreams')
+            ->where('id = :id')
+            ->andWhere('user_id = :uid')
+            ->andWhere('type = :type')
+            ->setParameter('id', (int) ($params['id'] ?? 0))
+            ->setParameter('uid', (int) $user['id'])
+            ->setParameter('type', 'ics')
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
 
         if (!is_array($upstream)) {
             $this->flash('danger', '未找到对应的 ICS 订阅源。');
@@ -486,11 +485,14 @@ final class WebUiController
         }
 
         $id = (int) ($params['id'] ?? 0);
-        $stmt = $this->pdo->prepare('DELETE FROM upstreams WHERE id = :id AND user_id = :uid');
-        $stmt->execute([':id' => $id, ':uid' => (int) $user['id']]);
-        if ($stmt->rowCount() > 0) {
-            $this->pdo->prepare('DELETE FROM ics_cache WHERE upstream_id = :id')->execute([':id' => $id]);
-            $this->pdo->prepare('DELETE FROM event_map WHERE upstream_id = :id')->execute([':id' => $id]);
+        $deleted = $this->db->delete('upstreams', [
+            'id' => $id,
+            'user_id' => (int) $user['id'],
+        ]);
+
+        if ($deleted > 0) {
+            $this->db->delete('ics_cache', ['upstream_id' => $id]);
+            $this->db->delete('event_map', ['upstream_id' => $id]);
             $this->flash('success', '已删除上游日历。');
         }
 
@@ -510,20 +512,17 @@ final class WebUiController
         $userId = (int) $user['id'];
         $id = (int) ($params['id'] ?? 0);
 
-        $this->pdo->beginTransaction();
-        try {
-            $clr = $this->pdo->prepare('UPDATE upstreams SET is_default = 0 WHERE user_id = :uid');
-            $clr->execute([':uid' => $userId]);
-
-            $set = $this->pdo->prepare(
-                'UPDATE upstreams SET is_default = 1, updated_at = :now WHERE id = :id AND user_id = :uid AND type = "caldav"'
-            );
-            $set->execute([':now' => Database::nowUtc(), ':id' => $id, ':uid' => $userId]);
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            $this->pdo->rollBack();
-            throw $e;
-        }
+        $this->db->transactional(static function (Connection $db) use ($userId, $id): void {
+            $db->update('upstreams', ['is_default' => 0], ['user_id' => $userId]);
+            $db->update('upstreams', [
+                'is_default' => 1,
+                'updated_at' => Database::nowUtc(),
+            ], [
+                'id' => $id,
+                'user_id' => $userId,
+                'type' => 'caldav',
+            ]);
+        });
 
         $this->flash('success', '已更新默认写入日历。');
         return Response::redirect('/');
@@ -539,13 +538,12 @@ final class WebUiController
             return Response::redirect('/');
         }
 
-        $stmt = $this->pdo->prepare(
-            'UPDATE oauth_tokens SET revoked = 1, updated_at = :now WHERE id = :id AND user_id = :uid'
-        );
-        $stmt->execute([
-            ':now' => Database::nowUtc(),
-            ':id' => (int) ($params['id'] ?? 0),
-            ':uid' => (int) $user['id'],
+        $this->db->update('oauth_tokens', [
+            'revoked' => 1,
+            'updated_at' => Database::nowUtc(),
+        ], [
+            'id' => (int) ($params['id'] ?? 0),
+            'user_id' => (int) $user['id'],
         ]);
 
         $this->flash('success', '已吊销该设备的访问凭据。');
@@ -561,9 +559,15 @@ final class WebUiController
         if (!is_int($uid) && !is_numeric($uid)) {
             return null;
         }
-        $stmt = $this->pdo->prepare('SELECT * FROM users WHERE id = :id LIMIT 1');
-        $stmt->execute([':id' => (int) $uid]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('users')
+            ->where('id = :id')
+            ->setParameter('id', (int) $uid)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -572,9 +576,15 @@ final class WebUiController
      */
     private function fetchUpstreams(int $userId): array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM upstreams WHERE user_id = :uid ORDER BY is_default DESC, id ASC');
-        $stmt->execute([':uid' => $userId]);
-        return $stmt->fetchAll();
+        return $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('upstreams')
+            ->where('user_id = :uid')
+            ->orderBy('is_default', 'DESC')
+            ->addOrderBy('id', 'ASC')
+            ->setParameter('uid', $userId)
+            ->executeQuery()
+            ->fetchAllAssociative();
     }
 
     /**
@@ -582,11 +592,16 @@ final class WebUiController
      */
     private function fetchActiveTokens(int $userId): array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT id, client_id, created_at, expires_at FROM oauth_tokens WHERE user_id = :uid AND revoked = 0 ORDER BY id DESC'
-        );
-        $stmt->execute([':uid' => $userId]);
-        return $stmt->fetchAll();
+        return $this->db->createQueryBuilder()
+            ->select('id', 'client_id', 'created_at', 'expires_at')
+            ->from('oauth_tokens')
+            ->where('user_id = :uid')
+            ->andWhere('revoked = :revoked')
+            ->orderBy('id', 'DESC')
+            ->setParameter('uid', $userId)
+            ->setParameter('revoked', 0)
+            ->executeQuery()
+            ->fetchAllAssociative();
     }
 
     /**
@@ -597,16 +612,26 @@ final class WebUiController
         if ($token === '') {
             return null;
         }
-        $stmt = $this->pdo->prepare('SELECT * FROM pairing_sessions WHERE pairing_token = :tok LIMIT 1');
-        $stmt->execute([':tok' => $token]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('pairing_sessions')
+            ->where('pairing_token = :tok')
+            ->setParameter('tok', $token)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
     private function markPairingExpired(int $id): void
     {
-        $stmt = $this->pdo->prepare('UPDATE pairing_sessions SET status = "expired", updated_at = :now WHERE id = :id');
-        $stmt->execute([':now' => Database::nowUtc(), ':id' => $id]);
+        $this->db->update('pairing_sessions', [
+            'status' => 'expired',
+            'updated_at' => Database::nowUtc(),
+        ], [
+            'id' => $id,
+        ]);
     }
 
     private function isExpired(string $isoTime): bool

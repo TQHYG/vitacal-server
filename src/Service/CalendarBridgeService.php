@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace PsvCal\Service;
 
 use DateTimeImmutable;
-use PDO;
+use Doctrine\DBAL\Connection;
 use PsvCal\Database;
 use PsvCal\Support\Crypto;
 use RuntimeException;
@@ -18,13 +18,13 @@ final class CalendarBridgeService
     private IcsSyncService $icsSyncService;
 
     public function __construct(
-        private PDO $pdo,
+        private Connection $db,
         private Crypto $crypto,
         private CalDavClient $calDavClient,
         private IcsConverter $icsConverter,
         ?IcsSyncService $icsSyncService = null
     ) {
-        $this->icsSyncService = $icsSyncService ?? new IcsSyncService($pdo, $calDavClient);
+        $this->icsSyncService = $icsSyncService ?? new IcsSyncService($db, $calDavClient);
     }
 
     /**
@@ -32,11 +32,17 @@ final class CalendarBridgeService
      */
     public function listUserUpstreams(int $userId): array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT * FROM upstreams WHERE user_id = :uid AND enabled = 1 ORDER BY is_default DESC, id ASC'
-        );
-        $stmt->execute([':uid' => $userId]);
-        return $stmt->fetchAll();
+        return $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('upstreams')
+            ->where('user_id = :uid')
+            ->andWhere('enabled = :enabled')
+            ->orderBy('is_default', 'DESC')
+            ->addOrderBy('id', 'ASC')
+            ->setParameter('uid', $userId)
+            ->setParameter('enabled', 1)
+            ->executeQuery()
+            ->fetchAllAssociative();
     }
 
     /**
@@ -47,28 +53,55 @@ final class CalendarBridgeService
     public function resolveUpstream(int $userId, string $calendarId): ?array
     {
         if ($calendarId === 'primary') {
-            $stmt = $this->pdo->prepare(
-                'SELECT * FROM upstreams WHERE user_id = :uid AND enabled = 1 AND type = "caldav" ORDER BY is_default DESC, id ASC LIMIT 1'
-            );
-            $stmt->execute([':uid' => $userId]);
-            $row = $stmt->fetch();
+            $row = $this->db->createQueryBuilder()
+                ->select('*')
+                ->from('upstreams')
+                ->where('user_id = :uid')
+                ->andWhere('enabled = :enabled')
+                ->andWhere('type = :type')
+                ->orderBy('is_default', 'DESC')
+                ->addOrderBy('id', 'ASC')
+                ->setParameter('uid', $userId)
+                ->setParameter('enabled', 1)
+                ->setParameter('type', 'caldav')
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchAssociative();
+
             if (is_array($row)) {
                 return $row;
             }
-            $stmt = $this->pdo->prepare(
-                'SELECT * FROM upstreams WHERE user_id = :uid AND enabled = 1 ORDER BY is_default DESC, id ASC LIMIT 1'
-            );
-            $stmt->execute([':uid' => $userId]);
-            $fallback = $stmt->fetch();
+
+            $fallback = $this->db->createQueryBuilder()
+                ->select('*')
+                ->from('upstreams')
+                ->where('user_id = :uid')
+                ->andWhere('enabled = :enabled')
+                ->orderBy('is_default', 'DESC')
+                ->addOrderBy('id', 'ASC')
+                ->setParameter('uid', $userId)
+                ->setParameter('enabled', 1)
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchAssociative();
+
             return is_array($fallback) ? $fallback : null;
         }
 
         if (preg_match('/^cal_(\d+)$/', $calendarId, $m) === 1) {
-            $stmt = $this->pdo->prepare(
-                'SELECT * FROM upstreams WHERE user_id = :uid AND id = :id AND enabled = 1 LIMIT 1'
-            );
-            $stmt->execute([':uid' => $userId, ':id' => (int) $m[1]]);
-            $row = $stmt->fetch();
+            $row = $this->db->createQueryBuilder()
+                ->select('*')
+                ->from('upstreams')
+                ->where('user_id = :uid')
+                ->andWhere('id = :id')
+                ->andWhere('enabled = :enabled')
+                ->setParameter('uid', $userId)
+                ->setParameter('id', (int) $m[1])
+                ->setParameter('enabled', 1)
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchAssociative();
+
             return is_array($row) ? $row : null;
         }
 
@@ -293,8 +326,7 @@ final class CalendarBridgeService
             $password
         );
 
-        $stmt = $this->pdo->prepare('DELETE FROM event_map WHERE id = :id');
-        $stmt->execute([':id' => (int) $map['id']]);
+        $this->db->delete('event_map', ['id' => (int) $map['id']]);
     }
 
     /**
@@ -314,11 +346,17 @@ final class CalendarBridgeService
      */
     private function findEventMap(int $upstreamId, string $eventId): ?array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT * FROM event_map WHERE upstream_id = :uid AND google_event_id = :eid LIMIT 1'
-        );
-        $stmt->execute([':uid' => $upstreamId, ':eid' => $eventId]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('event_map')
+            ->where('upstream_id = :uid')
+            ->andWhere('google_event_id = :eid')
+            ->setParameter('uid', $upstreamId)
+            ->setParameter('eid', $eventId)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -333,30 +371,24 @@ final class CalendarBridgeService
         $now = Database::nowUtc();
 
         if ($existing !== null) {
-            $stmt = $this->pdo->prepare(
-                'UPDATE event_map SET ical_uid = :ical, caldav_href = :href, etag = :etag, updated_at = :now WHERE id = :id'
-            );
-            $stmt->execute([
-                ':ical' => $icalUid,
-                ':href' => $href,
-                ':etag' => $etag,
-                ':now' => $now,
-                ':id' => (int) $existing['id'],
+            $this->db->update('event_map', [
+                'ical_uid' => $icalUid,
+                'caldav_href' => $href,
+                'etag' => $etag,
+                'updated_at' => $now,
+            ], [
+                'id' => (int) $existing['id'],
             ]);
             return;
         }
 
-        $stmt = $this->pdo->prepare(
-            'INSERT INTO event_map (upstream_id, google_event_id, ical_uid, caldav_href, etag, updated_at)
-             VALUES (:uid, :eid, :ical, :href, :etag, :now)'
-        );
-        $stmt->execute([
-            ':uid' => $upstreamId,
-            ':eid' => $googleEventId,
-            ':ical' => $icalUid,
-            ':href' => $href,
-            ':etag' => $etag,
-            ':now' => $now,
+        $this->db->insert('event_map', [
+            'upstream_id' => $upstreamId,
+            'google_event_id' => $googleEventId,
+            'ical_uid' => $icalUid,
+            'caldav_href' => $href,
+            'etag' => $etag,
+            'updated_at' => $now,
         ]);
     }
 }

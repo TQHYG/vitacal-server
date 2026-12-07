@@ -8,7 +8,7 @@ use chillerlan\QRCode\Common\EccLevel;
 use chillerlan\QRCode\Output\QROutputInterface;
 use chillerlan\QRCode\QRCode;
 use chillerlan\QRCode\QROptions;
-use PDO;
+use Doctrine\DBAL\Connection;
 use PsvCal\Config;
 use PsvCal\Database;
 use PsvCal\Http\Request;
@@ -22,7 +22,7 @@ final class GoogleOAuthController
 {
     public function __construct(
         private Config $config,
-        private PDO $pdo
+        private Connection $db
     ) {
     }
 
@@ -200,15 +200,17 @@ final class GoogleOAuthController
         }
 
         if ($accessToken !== '') {
-            $stmt = $this->pdo->prepare(
-                'SELECT t.client_id, t.scope, t.expires_at, u.id, u.github_login, u.email, u.display_name
-                 FROM oauth_tokens t
-                 JOIN users u ON u.id = t.user_id
-                 WHERE t.access_token = :tok AND t.revoked = 0
-                 LIMIT 1'
-            );
-            $stmt->execute([':tok' => $accessToken]);
-            $row = $stmt->fetch();
+            $row = $this->db->createQueryBuilder()
+                ->select('t.client_id', 't.scope', 't.expires_at', 'u.id', 'u.github_login', 'u.email', 'u.display_name')
+                ->from('oauth_tokens', 't')
+                ->innerJoin('t', 'users', 'u', 'u.id = t.user_id')
+                ->where('t.access_token = :tok')
+                ->andWhere('t.revoked = :revoked')
+                ->setParameter('tok', $accessToken)
+                ->setParameter('revoked', 0)
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchAssociative();
 
             if (!is_array($row)) {
                 return Response::json([
@@ -278,16 +280,23 @@ final class GoogleOAuthController
             ], 400);
         }
 
-        $stmt = $this->pdo->prepare(
-            'UPDATE oauth_tokens
-             SET revoked = 1, updated_at = :now
-             WHERE (access_token = :tok1 OR refresh_token = :tok2) AND revoked = 0'
-        );
-        $stmt->execute([
-            ':now' => Database::nowUtc(),
-            ':tok1' => $token,
-            ':tok2' => $token,
-        ]);
+        $qb = $this->db->createQueryBuilder();
+        $qb->update('oauth_tokens')
+            ->set('revoked', ':revoked')
+            ->set('updated_at', ':now')
+            ->where(
+                $qb->expr()->or(
+                    $qb->expr()->eq('access_token', ':tok1'),
+                    $qb->expr()->eq('refresh_token', ':tok2')
+                )
+            )
+            ->andWhere('revoked = :active')
+            ->setParameter('revoked', 1)
+            ->setParameter('now', Database::nowUtc())
+            ->setParameter('tok1', $token)
+            ->setParameter('tok2', $token)
+            ->setParameter('active', 0)
+            ->executeStatement();
 
         return Response::json([], 200);
     }
@@ -303,25 +312,21 @@ final class GoogleOAuthController
         $pairingToken = bin2hex(random_bytes(20));
         $userCode = strtoupper(substr(bin2hex(random_bytes(4)), 0, 4) . '-' . substr(bin2hex(random_bytes(4)), 0, 4));
 
-        $stmt = $this->pdo->prepare(
-            'INSERT INTO pairing_sessions
-                (pairing_token, user_code, client_id, redirect_uri, scope, state, status, expires_at, created_at, updated_at)
-             VALUES
-                (:token, :ucode, :cid, :ruri, :scope, :state, "pending", :exp, :now, :now)'
-        );
-        $stmt->execute([
-            ':token' => $pairingToken,
-            ':ucode' => $userCode,
-            ':cid' => $request->query('client_id') ?: null,
-            ':ruri' => $request->query('redirect_uri') ?: null,
-            ':scope' => $request->query('scope') ?: null,
-            ':state' => $request->query('state') ?: null,
-            ':exp' => $expiresAt,
-            ':now' => $now,
+        $this->db->insert('pairing_sessions', [
+            'pairing_token' => $pairingToken,
+            'user_code' => $userCode,
+            'client_id' => $request->query('client_id') ?: null,
+            'redirect_uri' => $request->query('redirect_uri') ?: null,
+            'scope' => $request->query('scope') ?: null,
+            'state' => $request->query('state') ?: null,
+            'status' => 'pending',
+            'expires_at' => $expiresAt,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         return $this->findPairingByToken($pairingToken) ?? [
-            'id' => (int) $this->pdo->lastInsertId(),
+            'id' => (int) $this->db->lastInsertId(),
             'pairing_token' => $pairingToken,
             'user_code' => $userCode,
             'client_id' => $request->query('client_id'),
@@ -642,33 +647,28 @@ final class GoogleOAuthController
         $normalizedScope = $this->normalizeScope($rawScope);
         $clientId = (string) ($session['client_id'] ?? ($params['client_id'] ?? ''));
 
-        $this->pdo->beginTransaction();
-        try {
-            $upd = $this->pdo->prepare(
-                'UPDATE pairing_sessions SET status = "consumed", updated_at = :now WHERE id = :id'
-            );
-            $upd->execute([':now' => $now, ':id' => (int) $session['id']]);
+        $this->db->transactional(
+            static function (Connection $db) use ($session, $clientId, $accessToken, $refreshToken, $normalizedScope, $expiresAt, $now): void {
+                $db->update('pairing_sessions', [
+                    'status' => 'consumed',
+                    'updated_at' => $now,
+                ], [
+                    'id' => (int) $session['id'],
+                ]);
 
-            $ins = $this->pdo->prepare(
-                'INSERT INTO oauth_tokens
-                    (user_id, client_id, access_token, refresh_token, scope, expires_at, revoked, created_at, updated_at)
-                 VALUES
-                    (:uid, :cid, :at, :rt, :scope, :exp, 0, :now, :now)'
-            );
-            $ins->execute([
-                ':uid' => (int) $session['user_id'],
-                ':cid' => $clientId !== '' ? $clientId : null,
-                ':at' => $accessToken,
-                ':rt' => $refreshToken,
-                ':scope' => $normalizedScope,
-                ':exp' => $expiresAt,
-                ':now' => $now,
-            ]);
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            $this->pdo->rollBack();
-            throw $e;
-        }
+                $db->insert('oauth_tokens', [
+                    'user_id' => (int) $session['user_id'],
+                    'client_id' => $clientId !== '' ? $clientId : null,
+                    'access_token' => $accessToken,
+                    'refresh_token' => $refreshToken,
+                    'scope' => $normalizedScope,
+                    'expires_at' => $expiresAt,
+                    'revoked' => 0,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            }
+        );
 
         $payload = [
             'access_token' => $accessToken,
@@ -701,11 +701,16 @@ final class GoogleOAuthController
             ], 400, ['Pragma' => 'no-cache']);
         }
 
-        $stmt = $this->pdo->prepare(
-            'SELECT * FROM oauth_tokens WHERE refresh_token = :rt AND revoked = 0 LIMIT 1'
-        );
-        $stmt->execute([':rt' => $refreshToken]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('oauth_tokens')
+            ->where('refresh_token = :rt')
+            ->andWhere('revoked = :revoked')
+            ->setParameter('rt', $refreshToken)
+            ->setParameter('revoked', 0)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
 
         if (!is_array($row)) {
             return Response::json([
@@ -720,14 +725,12 @@ final class GoogleOAuthController
         $newAccessToken = 'ya29.psvcal_' . bin2hex(random_bytes(24));
         $normalizedScope = $this->normalizeScope((string) ($row['scope'] ?? 'https://www.googleapis.com/auth/calendar'));
 
-        $upd = $this->pdo->prepare(
-            'UPDATE oauth_tokens SET access_token = :at, expires_at = :exp, updated_at = :now WHERE id = :id'
-        );
-        $upd->execute([
-            ':at' => $newAccessToken,
-            ':exp' => $expiresAt,
-            ':now' => $now,
-            ':id' => (int) $row['id'],
+        $this->db->update('oauth_tokens', [
+            'access_token' => $newAccessToken,
+            'expires_at' => $expiresAt,
+            'updated_at' => $now,
+        ], [
+            'id' => (int) $row['id'],
         ]);
 
         $payload = [
@@ -917,9 +920,15 @@ final class GoogleOAuthController
      */
     private function findUserById(int $userId): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT id, github_login, email, display_name FROM users WHERE id = :id LIMIT 1');
-        $stmt->execute([':id' => $userId]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('id', 'github_login', 'email', 'display_name')
+            ->from('users')
+            ->where('id = :id')
+            ->setParameter('id', $userId)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -928,15 +937,18 @@ final class GoogleOAuthController
      */
     private function findUserByAccessToken(string $accessToken): ?array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT u.id, u.github_login, u.email, u.display_name
-             FROM oauth_tokens t
-             JOIN users u ON u.id = t.user_id
-             WHERE t.access_token = :tok AND t.revoked = 0
-             LIMIT 1'
-        );
-        $stmt->execute([':tok' => $accessToken]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('u.id', 'u.github_login', 'u.email', 'u.display_name')
+            ->from('oauth_tokens', 't')
+            ->innerJoin('t', 'users', 'u', 'u.id = t.user_id')
+            ->where('t.access_token = :tok')
+            ->andWhere('t.revoked = :revoked')
+            ->setParameter('tok', $accessToken)
+            ->setParameter('revoked', 0)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -958,9 +970,15 @@ final class GoogleOAuthController
      */
     private function findPairingByAuthCode(string $code): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM pairing_sessions WHERE auth_code = :code LIMIT 1');
-        $stmt->execute([':code' => $code]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('pairing_sessions')
+            ->where('auth_code = :code')
+            ->setParameter('code', $code)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
@@ -969,16 +987,26 @@ final class GoogleOAuthController
      */
     private function findPairingByToken(string $token): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM pairing_sessions WHERE pairing_token = :tok LIMIT 1');
-        $stmt->execute([':tok' => $token]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('*')
+            ->from('pairing_sessions')
+            ->where('pairing_token = :tok')
+            ->setParameter('tok', $token)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
         return is_array($row) ? $row : null;
     }
 
     private function markPairingExpired(int $id): void
     {
-        $stmt = $this->pdo->prepare('UPDATE pairing_sessions SET status = "expired", updated_at = :now WHERE id = :id');
-        $stmt->execute([':now' => Database::nowUtc(), ':id' => $id]);
+        $this->db->update('pairing_sessions', [
+            'status' => 'expired',
+            'updated_at' => Database::nowUtc(),
+        ], [
+            'id' => $id,
+        ]);
     }
 
     private function isExpired(string $isoTime): bool

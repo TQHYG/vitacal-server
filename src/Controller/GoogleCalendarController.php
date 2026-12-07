@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace PsvCal\Controller;
 
 use DateTimeImmutable;
-use PDO;
+use Doctrine\DBAL\Connection;
 use PsvCal\Http\Request;
 use PsvCal\Http\Response;
 use PsvCal\Service\CalendarBridgeService;
@@ -17,7 +17,7 @@ use RuntimeException;
 final class GoogleCalendarController
 {
     public function __construct(
-        private PDO $pdo,
+        private Connection $db,
         private CalendarBridgeService $bridge
     ) {
     }
@@ -306,11 +306,16 @@ final class GoogleCalendarController
             return null;
         }
 
-        $stmt = $this->pdo->prepare(
-            'SELECT user_id, expires_at FROM oauth_tokens WHERE access_token = :tok AND revoked = 0 LIMIT 1'
-        );
-        $stmt->execute([':tok' => $token]);
-        $row = $stmt->fetch();
+        $row = $this->db->createQueryBuilder()
+            ->select('user_id', 'expires_at')
+            ->from('oauth_tokens')
+            ->where('access_token = :tok')
+            ->andWhere('revoked = :revoked')
+            ->setParameter('tok', $token)
+            ->setParameter('revoked', 0)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
 
         if (!is_array($row)) {
             return null;

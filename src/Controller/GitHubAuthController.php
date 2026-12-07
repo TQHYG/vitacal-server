@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace PsvCal\Controller;
 
+use Doctrine\DBAL\Connection;
 use GuzzleHttp\Client;
-use PDO;
 use PsvCal\Config;
 use PsvCal\Database;
 use PsvCal\Http\Request;
@@ -18,7 +18,7 @@ final class GitHubAuthController
 {
     public function __construct(
         private Config $config,
-        private PDO $pdo
+        private Connection $db
     ) {
     }
 
@@ -122,36 +122,37 @@ final class GitHubAuthController
     private function upsertUser(string $githubId, string $login, ?string $email, ?string $name): int
     {
         $now = Database::nowUtc();
-        $stmt = $this->pdo->prepare('SELECT id FROM users WHERE github_id = :gid LIMIT 1');
-        $stmt->execute([':gid' => $githubId]);
-        $existing = $stmt->fetch();
+        $existing = $this->db->createQueryBuilder()
+            ->select('id')
+            ->from('users')
+            ->where('github_id = :gid')
+            ->setParameter('gid', $githubId)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
 
         if (is_array($existing)) {
-            $upd = $this->pdo->prepare(
-                'UPDATE users SET github_login = :login, email = :email, display_name = :name, updated_at = :now WHERE id = :id'
-            );
-            $upd->execute([
-                ':login' => $login,
-                ':email' => $email,
-                ':name' => $name,
-                ':now' => $now,
-                ':id' => (int) $existing['id'],
+            $id = (int) $existing['id'];
+            $this->db->update('users', [
+                'github_login' => $login,
+                'email' => $email,
+                'display_name' => $name,
+                'updated_at' => $now,
+            ], [
+                'id' => $id,
             ]);
-            return (int) $existing['id'];
+            return $id;
         }
 
-        $ins = $this->pdo->prepare(
-            'INSERT INTO users (github_id, github_login, email, display_name, created_at, updated_at)
-             VALUES (:gid, :login, :email, :name, :now, :now)'
-        );
-        $ins->execute([
-            ':gid' => $githubId,
-            ':login' => $login,
-            ':email' => $email,
-            ':name' => $name,
-            ':now' => $now,
+        $this->db->insert('users', [
+            'github_id' => $githubId,
+            'github_login' => $login,
+            'email' => $email,
+            'display_name' => $name,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
-        return (int) $this->pdo->lastInsertId();
+        return (int) $this->db->lastInsertId();
     }
 }

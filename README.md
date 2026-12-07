@@ -25,7 +25,7 @@ php -r 'echo "base64:" . base64_encode(random_bytes(32)) . PHP_EOL;'
 
 Configure GitHub OAuth credentials (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`) in `.env`, and deploy with Nginx using [`deploy/nginx.conf.example`](deploy/nginx.conf.example).
 
-SQLite (`storage/psvcal.sqlite`) initializes automatically on first request; for MySQL, update `DB_DSN` and import `database/schema.sql`.
+Database tables are initialized automatically on first request via **Doctrine DBAL** across SQLite, MySQL, MariaDB, and PostgreSQL (configure `DB_URL` or `DB_DSN` + `DB_USER`/`DB_PASS` in `.env`).
 
 ## Scheduled ICS Subscription Sync (Cron)
 
