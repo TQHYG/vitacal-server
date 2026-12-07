@@ -48,13 +48,30 @@ final class GoogleCalendarController
      */
     public function calendarListGet(Request $request, array $params): Response
     {
-        $userId = $this->authenticate($request);
-        if ($userId === null) {
+        $user = $this->authenticateUser($request);
+        if ($user === null) {
             return Response::googleError(401, 'Invalid Credentials', 'authError');
         }
 
-        $upstream = $this->bridge->resolveUpstream($userId, $params['calendarId'] ?? '');
+        $calendarId = trim($params['calendarId'] ?? '');
+        $upstream = $this->bridge->resolveUpstream((int) $user['id'], $calendarId, $user['resolved_email']);
         if ($upstream === null) {
+            if ($this->isPrimaryAlias($calendarId, $user['resolved_email'])) {
+                return Response::json([
+                    'kind' => 'calendar#calendarListEntry',
+                    'etag' => '"vitacal-empty-primary"',
+                    'id' => $user['resolved_email'],
+                    'summary' => $user['display_name'],
+                    'timeZone' => 'UTC',
+                    'colorId' => '16',
+                    'backgroundColor' => '#4986e7',
+                    'foregroundColor' => '#ffffff',
+                    'selected' => true,
+                    'accessRole' => 'reader',
+                    'primary' => true,
+                    'defaultReminders' => [],
+                ]);
+            }
             return Response::googleError(404, 'Calendar not found.', 'notFound');
         }
 
@@ -66,13 +83,23 @@ final class GoogleCalendarController
      */
     public function calendarGet(Request $request, array $params): Response
     {
-        $userId = $this->authenticate($request);
-        if ($userId === null) {
+        $user = $this->authenticateUser($request);
+        if ($user === null) {
             return Response::googleError(401, 'Invalid Credentials', 'authError');
         }
 
-        $upstream = $this->bridge->resolveUpstream($userId, $params['calendarId'] ?? '');
+        $calendarId = trim($params['calendarId'] ?? '');
+        $upstream = $this->bridge->resolveUpstream((int) $user['id'], $calendarId, $user['resolved_email']);
         if ($upstream === null) {
+            if ($this->isPrimaryAlias($calendarId, $user['resolved_email'])) {
+                return Response::json([
+                    'kind' => 'calendar#calendar',
+                    'etag' => '"vitacal-empty-primary"',
+                    'id' => $user['resolved_email'],
+                    'summary' => $user['display_name'],
+                    'timeZone' => 'UTC',
+                ]);
+            }
             return Response::googleError(404, 'Calendar not found.', 'notFound');
         }
 
@@ -91,13 +118,27 @@ final class GoogleCalendarController
      */
     public function eventsList(Request $request, array $params): Response
     {
-        $userId = $this->authenticate($request);
-        if ($userId === null) {
+        $user = $this->authenticateUser($request);
+        if ($user === null) {
             return Response::googleError(401, 'Invalid Credentials', 'authError');
         }
 
-        $upstream = $this->bridge->resolveUpstream($userId, $params['calendarId'] ?? '');
+        $calendarId = trim($params['calendarId'] ?? '');
+        $upstream = $this->bridge->resolveUpstream((int) $user['id'], $calendarId, $user['resolved_email']);
         if ($upstream === null) {
+            if ($this->isPrimaryAlias($calendarId, $user['resolved_email'])) {
+                return Response::json([
+                    'kind' => 'calendar#events',
+                    'etag' => '"vitacal-empty-events"',
+                    'summary' => $user['display_name'],
+                    'updated' => gmdate('Y-m-d\TH:i:s.000\Z'),
+                    'timeZone' => 'UTC',
+                    'accessRole' => 'reader',
+                    'defaultReminders' => [],
+                    'nextSyncToken' => 'psvcal_ev_empty_' . time(),
+                    'items' => [],
+                ]);
+            }
             return Response::googleError(404, 'Calendar not found.', 'notFound');
         }
 
@@ -301,16 +342,26 @@ final class GoogleCalendarController
 
     private function authenticate(Request $request): ?int
     {
+        $user = $this->authenticateUser($request);
+        return $user !== null ? (int) $user['id'] : null;
+    }
+
+    /**
+     * @return array{id: int, github_login: string, display_name: string, resolved_email: string}|null
+     */
+    private function authenticateUser(Request $request): ?array
+    {
         $token = $request->bearerToken();
         if ($token === null) {
             return null;
         }
 
         $row = $this->db->createQueryBuilder()
-            ->select('user_id', 'expires_at')
-            ->from('oauth_tokens')
-            ->where('access_token = :tok')
-            ->andWhere('revoked = :revoked')
+            ->select('t.expires_at', 'u.id', 'u.github_login', 'u.email', 'u.display_name')
+            ->from('oauth_tokens', 't')
+            ->innerJoin('t', 'users', 'u', 'u.id = t.user_id')
+            ->where('t.access_token = :tok')
+            ->andWhere('t.revoked = :revoked')
             ->setParameter('tok', $token)
             ->setParameter('revoked', 0)
             ->setMaxResults(1)
@@ -326,7 +377,25 @@ final class GoogleCalendarController
             return null;
         }
 
-        return (int) $row['user_id'];
+        $login = (string) ($row['github_login'] ?? 'user');
+        $email = !empty($row['email'])
+            ? (string) $row['email']
+            : ($login . '@users.' . $request->host());
+
+        return [
+            'id' => (int) $row['id'],
+            'github_login' => $login,
+            'display_name' => (string) ($row['display_name'] ?: $login),
+            'resolved_email' => $email,
+        ];
+    }
+
+    private function isPrimaryAlias(string $calendarId, string $userEmail): bool
+    {
+        $lower = strtolower(trim($calendarId));
+        return $lower === 'primary'
+            || $lower === 'default'
+            || strcasecmp(trim($calendarId), $userEmail) === 0;
     }
 
     private function parseOptionalDateTime(string $raw): ?DateTimeImmutable

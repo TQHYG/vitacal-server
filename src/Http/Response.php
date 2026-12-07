@@ -62,9 +62,48 @@ final class Response
         ]);
     }
 
-    public static function noContent(): self
+    /**
+     * @param array<string, string> $extraHeaders
+     */
+    public static function xml(string $xml, int $status = 200, array $extraHeaders = []): self
     {
-        return new self(204, '', []);
+        $headers = array_merge([
+            'Content-Type' => 'text/xml; charset=UTF-8',
+            'Cache-Control' => 'no-store',
+        ], $extraHeaders);
+
+        return new self($status, $xml, $headers);
+    }
+
+    /**
+     * @param array<string, string> $extraHeaders
+     */
+    public static function ical(string $ics, int $status = 200, array $extraHeaders = []): self
+    {
+        $headers = array_merge([
+            'Content-Type' => 'text/calendar; charset=utf-8',
+            'Cache-Control' => 'no-store',
+        ], $extraHeaders);
+
+        return new self($status, $ics, $headers);
+    }
+
+    /**
+     * @param array<string, string> $extraHeaders
+     */
+    public static function davError(int $status, string $innerXml = '', array $extraHeaders = []): self
+    {
+        $body = '<?xml version="1.0" encoding="UTF-8"?>'
+            . '<D:error xmlns:D="DAV:" xmlns:caldav="urn:ietf:params:xml:ns:caldav">'
+            . $innerXml
+            . '</D:error>';
+
+        return self::xml($body, $status, $extraHeaders);
+    }
+
+    public static function noContent(array $extraHeaders = []): self
+    {
+        return new self(204, '', $extraHeaders);
     }
 
     public static function googleError(int $status, string $message, string $reason = 'invalid'): self

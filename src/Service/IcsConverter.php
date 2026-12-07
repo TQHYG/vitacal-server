@@ -229,6 +229,25 @@ final class IcsConverter
         $start = $vevent->DTSTART->getDateTime();
         $end = isset($vevent->DTEND) ? $vevent->DTEND->getDateTime() : $start;
 
+        // Recurring master events may start before timeMin yet still recur into the window
+        if (isset($vevent->RRULE)) {
+            if ($timeMax !== null && $start > $timeMax) {
+                return false;
+            }
+            $rrule = (string) $vevent->RRULE;
+            if ($timeMin !== null && preg_match('/(?:^|;)UNTIL=([0-9T]+Z?)/i', $rrule, $m) === 1) {
+                try {
+                    $until = new DateTimeImmutable($m[1], new DateTimeZone('UTC'));
+                    if ($until < $timeMin) {
+                        return false;
+                    }
+                } catch (\Throwable) {
+                    // Keep recurring event if UNTIL cannot be parsed
+                }
+            }
+            return true;
+        }
+
         if ($timeMin !== null && $end < $timeMin) {
             return false;
         }
@@ -236,6 +255,159 @@ final class IcsConverter
             return false;
         }
         return true;
+    }
+
+    /**
+     * Splits a multi-event VCALENDAR (such as an ICS subscription) into individual
+     * RFC 4791 CalDAV object resources grouped by UID (including referenced VTIMEZONEs).
+     *
+     * @return array<int, array{uid: string, resource_id: string, etag: string, ics: string}>
+     */
+    public function splitIcsByUid(
+        string $icsData,
+        ?DateTimeImmutable $timeMin = null,
+        ?DateTimeImmutable $timeMax = null
+    ): array {
+        if (trim($icsData) === '') {
+            return [];
+        }
+
+        try {
+            $vcal = Reader::read($icsData, Reader::OPTION_FORGIVING | Reader::OPTION_IGNORE_INVALID_LINES);
+        } catch (\Throwable) {
+            return [];
+        }
+
+        if (!$vcal instanceof VCalendar || !isset($vcal->VEVENT)) {
+            return [];
+        }
+
+        $timezones = [];
+        if (isset($vcal->VTIMEZONE)) {
+            foreach ($vcal->VTIMEZONE as $vtz) {
+                $tzid = isset($vtz->TZID) ? (string) $vtz->TZID : '';
+                if ($tzid !== '') {
+                    $timezones[$tzid] = $vtz;
+                }
+            }
+        }
+
+        /** @var array<string, array<int, VEvent>> $groups */
+        $groups = [];
+        foreach ($vcal->VEVENT as $vevent) {
+            if (!$vevent instanceof VEvent || !isset($vevent->DTSTART)) {
+                continue;
+            }
+            $uid = isset($vevent->UID) && trim((string) $vevent->UID) !== ''
+                ? trim((string) $vevent->UID)
+                : sha1($vevent->serialize());
+            $groups[$uid][] = $vevent;
+        }
+
+        $resources = [];
+        foreach ($groups as $uid => $vevents) {
+            if ($timeMin !== null || $timeMax !== null) {
+                $matched = false;
+                foreach ($vevents as $ve) {
+                    if ($this->matchesTimeWindow($ve, $timeMin, $timeMax)) {
+                        $matched = true;
+                        break;
+                    }
+                }
+                if (!$matched) {
+                    continue;
+                }
+            }
+
+            $singleCal = new VCalendar([
+                'PRODID' => '-//VitaCal//PS Vita Calendar Bridge//EN',
+                'VERSION' => '2.0',
+                'CALSCALE' => 'GREGORIAN',
+            ]);
+
+            $referencedTzids = [];
+            foreach ($vevents as $ve) {
+                foreach (['DTSTART', 'DTEND', 'RECURRENCE-ID', 'EXDATE', 'RDATE'] as $propName) {
+                    if (isset($ve->$propName)) {
+                        foreach ($ve->select($propName) as $prop) {
+                            $tzParam = $prop['TZID'] ?? null;
+                            if ($tzParam !== null) {
+                                $referencedTzids[(string) $tzParam] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            foreach (array_keys($referencedTzids) as $tzid) {
+                if (isset($timezones[$tzid])) {
+                    $singleCal->add(clone $timezones[$tzid]);
+                }
+            }
+
+            foreach ($vevents as $ve) {
+                $singleCal->add(clone $ve);
+            }
+
+            $serialized = $singleCal->serialize();
+            $resources[] = [
+                'uid' => $uid,
+                'resource_id' => self::safeResourceId($uid),
+                'etag' => '"' . sha1($serialized) . '"',
+                'ics' => $serialized,
+            ];
+        }
+
+        return $resources;
+    }
+
+    /**
+     * Extracts the primary VEVENT UID from a raw iCalendar payload.
+     */
+    public function extractPrimaryUid(string $icsData, string $fallbackUid): string
+    {
+        try {
+            $vcal = Reader::read($icsData, Reader::OPTION_FORGIVING | Reader::OPTION_IGNORE_INVALID_LINES);
+            if ($vcal instanceof VCalendar && isset($vcal->VEVENT)) {
+                foreach ($vcal->VEVENT as $vevent) {
+                    if ($vevent instanceof VEvent && isset($vevent->UID)) {
+                        $uid = trim((string) $vevent->UID);
+                        if ($uid !== '') {
+                            return $uid;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable) {
+            // Fall through to regex extraction
+        }
+
+        if (preg_match('/^UID(?:;[^:]*)?:([^\r\n]+)/mi', $icsData, $m) === 1) {
+            $uid = trim($m[1]);
+            if ($uid !== '') {
+                return $uid;
+            }
+        }
+
+        return $fallbackUid;
+    }
+
+    /**
+     * Produces a URL-path-safe CalDAV resource stem (without .ics) from a UID.
+     */
+    public static function safeResourceId(string $uid): string
+    {
+        $trimmed = trim($uid);
+        if (
+            $trimmed !== ''
+            && strlen($trimmed) <= 180
+            && !str_contains($trimmed, '..')
+            && preg_match('/^[A-Za-z0-9._@-]+$/', $trimmed) === 1
+        ) {
+            return $trimmed;
+        }
+
+        return self::encodeEventId($trimmed !== '' ? $trimmed : sha1(random_bytes(8)));
     }
 
     /**

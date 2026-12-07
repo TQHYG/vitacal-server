@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use PsvCal\Config;
 use PsvCal\Controller\GitHubAuthController;
+use PsvCal\Controller\GoogleCalDavController;
 use PsvCal\Controller\GoogleCalendarController;
 use PsvCal\Controller\GoogleOAuthController;
 use PsvCal\Controller\WebUiController;
@@ -55,6 +56,7 @@ try {
 
     $googleOAuth = new GoogleOAuthController($config, $db);
     $googleCalendar = new GoogleCalendarController($db, $bridgeService);
+    $googleCalDav = new GoogleCalDavController($config, $db, $bridgeService);
     $githubAuth = new GitHubAuthController($config, $db);
     $webUi = new WebUiController($db, $crypto, $icsSyncService);
 
@@ -106,6 +108,40 @@ try {
     $router->get('/o/oauth2/revoke', [$googleOAuth, 'revoke']);
     $router->post('/revoke', [$googleOAuth, 'revoke']);
     $router->get('/revoke', [$googleOAuth, 'revoke']);
+
+    // --- Google CalDAV v2 Bridge (PS Vita Native Calendar Sync) ---
+    foreach (['/caldav/v2', '/calendar/dav'] as $davPrefix) {
+        $router->add('OPTIONS', $davPrefix, [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/user', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/user/', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/events', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/events/', [$googleCalDav, 'options']);
+        $router->add('OPTIONS', $davPrefix . '/{calId}/events/{eventFile}', [$googleCalDav, 'options']);
+
+        $router->add('PROPFIND', $davPrefix, [$googleCalDav, 'propfindRoot']);
+        $router->add('PROPFIND', $davPrefix . '/', [$googleCalDav, 'propfindRoot']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}', [$googleCalDav, 'propfindCalendarHome']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}/', [$googleCalDav, 'propfindCalendarHome']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}/user', [$googleCalDav, 'propfindPrincipal']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}/user/', [$googleCalDav, 'propfindPrincipal']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}/events', [$googleCalDav, 'propfindEvents']);
+        $router->add('PROPFIND', $davPrefix . '/{calId}/events/', [$googleCalDav, 'propfindEvents']);
+
+        $router->add('REPORT', $davPrefix . '/{calId}', [$googleCalDav, 'reportEvents']);
+        $router->add('REPORT', $davPrefix . '/{calId}/', [$googleCalDav, 'reportEvents']);
+        $router->add('REPORT', $davPrefix . '/{calId}/events', [$googleCalDav, 'reportEvents']);
+        $router->add('REPORT', $davPrefix . '/{calId}/events/', [$googleCalDav, 'reportEvents']);
+
+        $router->add('PROPPATCH', $davPrefix . '/{calId}/events', [$googleCalDav, 'proppatchCalendar']);
+        $router->add('PROPPATCH', $davPrefix . '/{calId}/events/', [$googleCalDav, 'proppatchCalendar']);
+
+        $router->get($davPrefix . '/{calId}/events/{eventFile}', [$googleCalDav, 'getEvent']);
+        $router->put($davPrefix . '/{calId}/events/{eventFile}', [$googleCalDav, 'putEvent']);
+        $router->delete($davPrefix . '/{calId}/events/{eventFile}', [$googleCalDav, 'deleteEvent']);
+    }
 
     // --- Google Calendar API v3 Bridge ---
     $router->get('/calendar/v3/users/me/calendarList', [$googleCalendar, 'calendarList']);

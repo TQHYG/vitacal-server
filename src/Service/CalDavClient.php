@@ -82,6 +82,65 @@ final class CalDavClient
     }
 
     /**
+     * Fetches the upstream CalDAV collection's cs:getctag property via PROPFIND Depth: 0.
+     */
+    public function propfindCollectionCtag(
+        string $collectionUrl,
+        ?string $username,
+        ?string $password
+    ): ?string {
+        $xmlBody = <<<XML
+<?xml version="1.0" encoding="utf-8" ?>
+<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:prop>
+    <cs:getctag/>
+  </d:prop>
+</d:propfind>
+XML;
+
+        $options = [
+            'headers' => [
+                'Depth' => '0',
+                'Content-Type' => 'application/xml; charset=utf-8',
+            ],
+            'body' => $xmlBody,
+            'timeout' => 8.0,
+            'connect_timeout' => 5.0,
+        ];
+        if ($username !== null && $username !== '') {
+            $options['auth'] = [$username, $password ?? ''];
+        }
+
+        try {
+            $resp = $this->http->request('PROPFIND', $collectionUrl, $options);
+        } catch (GuzzleException) {
+            return null;
+        }
+
+        if ($resp->getStatusCode() >= 400) {
+            return null;
+        }
+
+        $body = (string) $resp->getBody();
+        $prev = libxml_use_internal_errors(true);
+        $xml = simplexml_load_string($body);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+
+        if ($xml === false) {
+            return null;
+        }
+
+        $nodes = $xml->xpath("//*[local-name()='getctag']");
+        if (!is_array($nodes) || $nodes === []) {
+            return null;
+        }
+
+        $ctag = trim((string) $nodes[0]);
+        return $ctag !== '' ? $ctag : null;
+    }
+
+    /**
      * Executes a CalDAV REPORT calendar-query and returns raw ICS objects with href + etag.
      *
      * @return array<int, array{href: string, etag: string, ics: string}>
@@ -91,7 +150,8 @@ final class CalDavClient
         ?string $username,
         ?string $password,
         ?DateTimeImmutable $timeMin = null,
-        ?DateTimeImmutable $timeMax = null
+        ?DateTimeImmutable $timeMax = null,
+        bool $includeCalendarData = true
     ): array {
         $timeRangeXml = '';
         if ($timeMin !== null || $timeMax !== null) {
@@ -105,12 +165,13 @@ final class CalDavClient
             $timeRangeXml = '<c:time-range' . $attrs . '/>';
         }
 
+        $calDataProp = $includeCalendarData ? "\n    <c:calendar-data/>" : '';
+
         $xmlBody = <<<XML
 <?xml version="1.0" encoding="utf-8" ?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
-    <d:getetag/>
-    <c:calendar-data/>
+    <d:getetag/>{$calDataProp}
   </d:prop>
   <c:filter>
     <c:comp-filter name="VCALENDAR">
@@ -143,13 +204,109 @@ XML;
             throw new RuntimeException('CalDAV REPORT returned HTTP ' . $resp->getStatusCode());
         }
 
-        return $this->parseMultiStatusCalendarData((string) $resp->getBody(), $collectionUrl);
+        return $this->parseMultiStatusCalendarData((string) $resp->getBody(), $collectionUrl, $includeCalendarData);
+    }
+
+    /**
+     * Executes a CalDAV REPORT calendar-multiget for a list of upstream resource hrefs.
+     *
+     * @param array<int, string> $hrefs
+     * @return array<int, array{href: string, etag: string, ics: string}>
+     */
+    public function multigetCalendarEvents(
+        string $collectionUrl,
+        array $hrefs,
+        ?string $username,
+        ?string $password
+    ): array {
+        if ($hrefs === []) {
+            return [];
+        }
+
+        $hrefXml = '';
+        foreach ($hrefs as $href) {
+            $pathOnly = parse_url($href, PHP_URL_PATH);
+            $target = is_string($pathOnly) && $pathOnly !== '' ? $pathOnly : $href;
+            $hrefXml .= '  <d:href>' . htmlspecialchars($target, ENT_XML1 | ENT_QUOTES, 'UTF-8') . "</d:href>\n";
+        }
+
+        $xmlBody = <<<XML
+<?xml version="1.0" encoding="utf-8" ?>
+<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:getetag/>
+    <c:calendar-data/>
+  </d:prop>
+{$hrefXml}</c:calendar-multiget>
+XML;
+
+        $options = [
+            'headers' => [
+                'Depth' => '1',
+                'Content-Type' => 'application/xml; charset=utf-8',
+            ],
+            'body' => $xmlBody,
+        ];
+        if ($username !== null && $username !== '') {
+            $options['auth'] = [$username, $password ?? ''];
+        }
+
+        try {
+            $resp = $this->http->request('REPORT', $collectionUrl, $options);
+        } catch (GuzzleException $e) {
+            throw new RuntimeException('CalDAV multiget failed: ' . $e->getMessage(), 0, $e);
+        }
+
+        if ($resp->getStatusCode() >= 400) {
+            throw new RuntimeException('CalDAV multiget returned HTTP ' . $resp->getStatusCode());
+        }
+
+        return $this->parseMultiStatusCalendarData((string) $resp->getBody(), $collectionUrl, true);
+    }
+
+    /**
+     * Fetches a single VEVENT resource via CalDAV GET.
+     *
+     * @return array{href: string, etag: string, ics: string}|null
+     */
+    public function getEvent(
+        string $resourceUrl,
+        ?string $username,
+        ?string $password
+    ): ?array {
+        $options = [
+            'headers' => [
+                'Accept' => 'text/calendar, */*;q=0.8',
+            ],
+        ];
+        if ($username !== null && $username !== '') {
+            $options['auth'] = [$username, $password ?? ''];
+        }
+
+        try {
+            $resp = $this->http->request('GET', $resourceUrl, $options);
+        } catch (GuzzleException $e) {
+            throw new RuntimeException('CalDAV GET failed: ' . $e->getMessage(), 0, $e);
+        }
+
+        if ($resp->getStatusCode() === 404) {
+            return null;
+        }
+        if ($resp->getStatusCode() >= 400) {
+            throw new RuntimeException('CalDAV GET returned HTTP ' . $resp->getStatusCode());
+        }
+
+        return [
+            'href' => $resourceUrl,
+            'etag' => trim($resp->getHeaderLine('ETag')),
+            'ics' => (string) $resp->getBody(),
+        ];
     }
 
     /**
      * Creates or updates a VEVENT resource via CalDAV PUT.
      *
-     * @return array{href: string, etag: string}
+     * @return array{href: string, etag: string, status: int}
      */
     public function putEvent(
         string $resourceUrl,
@@ -179,13 +336,15 @@ XML;
             throw new RuntimeException('CalDAV PUT failed: ' . $e->getMessage(), 0, $e);
         }
 
-        if ($resp->getStatusCode() >= 400) {
-            throw new RuntimeException('CalDAV PUT returned HTTP ' . $resp->getStatusCode());
+        $status = $resp->getStatusCode();
+        if ($status >= 400) {
+            throw new RuntimeException('CalDAV PUT returned HTTP ' . $status);
         }
 
         return [
             'href' => $resourceUrl,
-            'etag' => $resp->getHeaderLine('ETag'),
+            'etag' => trim($resp->getHeaderLine('ETag')),
+            'status' => $status,
         ];
     }
 
@@ -216,8 +375,11 @@ XML;
     /**
      * @return array<int, array{href: string, etag: string, ics: string}>
      */
-    private function parseMultiStatusCalendarData(string $xmlString, string $baseUrl): array
-    {
+    private function parseMultiStatusCalendarData(
+        string $xmlString,
+        string $baseUrl,
+        bool $requireCalendarData = true
+    ): array {
         $prev = libxml_use_internal_errors(true);
         $xml = simplexml_load_string($xmlString);
         libxml_clear_errors();
@@ -227,34 +389,27 @@ XML;
             return [];
         }
 
-        $xml->registerXPathNamespace('d', 'DAV:');
-        $xml->registerXPathNamespace('c', 'urn:ietf:params:xml:ns:caldav');
-
-        $responses = $xml->xpath('//d:response');
+        $responses = $xml->xpath("//*[local-name()='response']");
         if (!is_array($responses)) {
             return [];
         }
 
         $items = [];
         foreach ($responses as $node) {
-            $node->registerXPathNamespace('d', 'DAV:');
-            $node->registerXPathNamespace('c', 'urn:ietf:params:xml:ns:caldav');
-
-            $hrefNodes = $node->xpath('./d:href');
-            $etagNodes = $node->xpath('.//d:getetag');
-            $dataNodes = $node->xpath('.//c:calendar-data');
-
-            if (!is_array($dataNodes) || $dataNodes === []) {
-                continue;
-            }
-
-            $ics = trim((string) $dataNodes[0]);
-            if ($ics === '') {
-                continue;
-            }
+            $hrefNodes = $node->xpath("./*[local-name()='href']");
+            $etagNodes = $node->xpath(".//*[local-name()='getetag']");
+            $dataNodes = $node->xpath(".//*[local-name()='calendar-data']");
 
             $rawHref = is_array($hrefNodes) && $hrefNodes !== [] ? trim((string) $hrefNodes[0]) : '';
             $etag = is_array($etagNodes) && $etagNodes !== [] ? trim((string) $etagNodes[0]) : '';
+            $ics = is_array($dataNodes) && $dataNodes !== [] ? trim((string) $dataNodes[0]) : '';
+
+            if ($requireCalendarData && $ics === '') {
+                continue;
+            }
+            if (!$requireCalendarData && ($rawHref === '' || $etag === '')) {
+                continue;
+            }
 
             $items[] = [
                 'href' => $this->resolveHref($baseUrl, $rawHref),
