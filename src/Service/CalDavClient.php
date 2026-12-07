@@ -8,6 +8,8 @@ use DateTimeImmutable;
 use DateTimeZone;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
+use Psr\Http\Message\ResponseInterface;
+use PsvCal\Support\UpstreamHttpLogger;
 use RuntimeException;
 
 /**
@@ -16,17 +18,24 @@ use RuntimeException;
 final class CalDavClient
 {
     private Client $http;
+    private ?UpstreamHttpLogger $logger;
 
-    public function __construct(?Client $client = null)
+    public function __construct(?Client $client = null, ?UpstreamHttpLogger $logger = null)
     {
         $this->http = $client ?? new Client([
             'timeout' => 20.0,
             'connect_timeout' => 10.0,
             'http_errors' => false,
+            'allow_redirects' => [
+                'max' => 5,
+                'strict' => true,
+                'track_redirects' => true,
+            ],
             'headers' => [
                 'User-Agent' => 'VitaCal/1.0 (+https://vitacal.tqhyg.net)',
             ],
         ]);
+        $this->logger = $logger;
     }
 
     /**
@@ -51,11 +60,7 @@ final class CalDavClient
             $headers['If-Modified-Since'] = $ifModifiedSince;
         }
 
-        try {
-            $resp = $this->http->request('GET', $normalized, ['headers' => $headers]);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('Failed to fetch ICS feed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp, $body] = $this->sendRequest('ics.fetch', 'GET', $normalized, ['headers' => $headers], 'Failed to fetch ICS feed');
 
         $status = $resp->getStatusCode();
         if ($status >= 400) {
@@ -67,7 +72,7 @@ final class CalDavClient
 
         return [
             'status' => $status,
-            'body' => (string) $resp->getBody(),
+            'body' => $body,
             'etag' => $etag !== '' ? $etag : null,
             'last_modified' => $lastModified !== '' ? $lastModified : null,
         ];
@@ -112,8 +117,8 @@ XML;
         }
 
         try {
-            $resp = $this->http->request('PROPFIND', $collectionUrl, $options);
-        } catch (GuzzleException) {
+            [$resp, $body] = $this->sendRequest('caldav.propfind_ctag', 'PROPFIND', $collectionUrl, $options, 'CalDAV PROPFIND failed');
+        } catch (RuntimeException) {
             return null;
         }
 
@@ -121,7 +126,6 @@ XML;
             return null;
         }
 
-        $body = (string) $resp->getBody();
         $prev = libxml_use_internal_errors(true);
         $xml = simplexml_load_string($body);
         libxml_clear_errors();
@@ -194,17 +198,13 @@ XML;
             $options['auth'] = [$username, $password ?? ''];
         }
 
-        try {
-            $resp = $this->http->request('REPORT', $collectionUrl, $options);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('CalDAV REPORT failed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp, $body] = $this->sendRequest('caldav.report_query', 'REPORT', $collectionUrl, $options, 'CalDAV REPORT failed');
 
         if ($resp->getStatusCode() >= 400) {
             throw new RuntimeException('CalDAV REPORT returned HTTP ' . $resp->getStatusCode());
         }
 
-        return $this->parseMultiStatusCalendarData((string) $resp->getBody(), $collectionUrl, $includeCalendarData);
+        return $this->parseMultiStatusCalendarData($body, $collectionUrl, $includeCalendarData);
     }
 
     /**
@@ -251,17 +251,13 @@ XML;
             $options['auth'] = [$username, $password ?? ''];
         }
 
-        try {
-            $resp = $this->http->request('REPORT', $collectionUrl, $options);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('CalDAV multiget failed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp, $body] = $this->sendRequest('caldav.report_multiget', 'REPORT', $collectionUrl, $options, 'CalDAV multiget failed');
 
         if ($resp->getStatusCode() >= 400) {
             throw new RuntimeException('CalDAV multiget returned HTTP ' . $resp->getStatusCode());
         }
 
-        return $this->parseMultiStatusCalendarData((string) $resp->getBody(), $collectionUrl, true);
+        return $this->parseMultiStatusCalendarData($body, $collectionUrl, true);
     }
 
     /**
@@ -283,11 +279,7 @@ XML;
             $options['auth'] = [$username, $password ?? ''];
         }
 
-        try {
-            $resp = $this->http->request('GET', $resourceUrl, $options);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('CalDAV GET failed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp, $body] = $this->sendRequest('caldav.get', 'GET', $resourceUrl, $options, 'CalDAV GET failed');
 
         if ($resp->getStatusCode() === 404) {
             return null;
@@ -299,7 +291,7 @@ XML;
         return [
             'href' => $resourceUrl,
             'etag' => trim($resp->getHeaderLine('ETag')),
-            'ics' => (string) $resp->getBody(),
+            'ics' => $body,
         ];
     }
 
@@ -330,11 +322,7 @@ XML;
             $options['auth'] = [$username, $password ?? ''];
         }
 
-        try {
-            $resp = $this->http->request('PUT', $resourceUrl, $options);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('CalDAV PUT failed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp] = $this->sendRequest('caldav.put', 'PUT', $resourceUrl, $options, 'CalDAV PUT failed');
 
         $status = $resp->getStatusCode();
         if ($status >= 400) {
@@ -361,14 +349,47 @@ XML;
             $options['auth'] = [$username, $password ?? ''];
         }
 
-        try {
-            $resp = $this->http->request('DELETE', $resourceUrl, $options);
-        } catch (GuzzleException $e) {
-            throw new RuntimeException('CalDAV DELETE failed: ' . $e->getMessage(), 0, $e);
-        }
+        [$resp] = $this->sendRequest('caldav.delete', 'DELETE', $resourceUrl, $options, 'CalDAV DELETE failed');
 
         if ($resp->getStatusCode() >= 400 && $resp->getStatusCode() !== 404) {
             throw new RuntimeException('CalDAV DELETE returned HTTP ' . $resp->getStatusCode());
+        }
+    }
+
+    /**
+     * Executes an upstream HTTP request via Guzzle and records full details when UpstreamHttpLogger is enabled.
+     *
+     * @param array<string, mixed> $options
+     * @return array{0: ResponseInterface, 1: string}
+     */
+    private function sendRequest(
+        string $operation,
+        string $method,
+        string $url,
+        array $options,
+        string $errorPrefix
+    ): array {
+        if (!isset($options['allow_redirects'])) {
+            $options['allow_redirects'] = [
+                'max' => 5,
+                'strict' => true,
+                'track_redirects' => true,
+            ];
+        }
+
+        $startNs = hrtime(true);
+        try {
+            $resp = $this->http->request($method, $url, $options);
+            $body = (string) $resp->getBody();
+            $durationMs = (hrtime(true) - $startNs) / 1_000_000.0;
+
+            $this->logger?->logExchange($operation, $method, $url, $options, $resp, null, $durationMs, $body);
+
+            return [$resp, $body];
+        } catch (GuzzleException $e) {
+            $durationMs = (hrtime(true) - $startNs) / 1_000_000.0;
+            $this->logger?->logExchange($operation, $method, $url, $options, null, $e, $durationMs, null);
+            throw new RuntimeException($errorPrefix . ': ' . $e->getMessage(), 0, $e);
         }
     }
 

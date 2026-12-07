@@ -18,6 +18,7 @@ use PsvCal\Service\IcsConverter;
 use PsvCal\Service\IcsSyncService;
 use PsvCal\Support\Crypto;
 use PsvCal\Support\RequestCaptureLogger;
+use PsvCal\Support\UpstreamHttpLogger;
 
 $baseDir = dirname(__DIR__);
 require_once $baseDir . '/vendor/autoload.php';
@@ -49,14 +50,20 @@ try {
     $db = $database->connection();
     $crypto = new Crypto($config->get('APP_ENC_KEY', ''));
 
-    $calDavClient = new CalDavClient();
+    $upstreamLogger = new UpstreamHttpLogger(
+        $config->getBool('UPSTREAM_LOG_ENABLED', false),
+        $config->resolvePath($config->get('UPSTREAM_LOG_PATH', 'storage/logs/upstream.jsonl')),
+        $captureLogger->requestId()
+    );
+
+    $calDavClient = new CalDavClient(null, $upstreamLogger);
     $icsConverter = new IcsConverter();
     $icsSyncService = new IcsSyncService($db, $calDavClient);
     $bridgeService = new CalendarBridgeService($db, $crypto, $calDavClient, $icsConverter, $icsSyncService);
 
     $googleOAuth = new GoogleOAuthController($config, $db);
     $googleCalendar = new GoogleCalendarController($db, $bridgeService);
-    $googleCalDav = new GoogleCalDavController($config, $db, $bridgeService);
+    $googleCalDav = new GoogleCalDavController($config, $db, $bridgeService, $upstreamLogger);
     $githubAuth = new GitHubAuthController($config, $db);
     $webUi = new WebUiController($db, $crypto, $icsSyncService);
 

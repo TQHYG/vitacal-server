@@ -11,8 +11,10 @@ use PsvCal\Config;
 use PsvCal\Http\Request;
 use PsvCal\Http\Response;
 use PsvCal\Service\CalendarBridgeService;
+use PsvCal\Support\UpstreamHttpLogger;
 use RuntimeException;
 use SimpleXMLElement;
+use Throwable;
 
 /**
  * Google CalDAV v2 protocol bridge (/caldav/v2/...) consumed by the PS Vita Calendar app.
@@ -28,7 +30,8 @@ final class GoogleCalDavController
     public function __construct(
         private Config $config,
         private Connection $db,
-        private CalendarBridgeService $bridge
+        private CalendarBridgeService $bridge,
+        private ?UpstreamHttpLogger $upstreamLogger = null
     ) {
     }
 
@@ -187,8 +190,8 @@ final class GoogleCalDavController
             $wantsData = $requested === null || in_array('calendar-data', $requested, true);
             try {
                 $resources = $this->bridge->fetchCalDavResources($collection['upstream'], null, null, $wantsData);
-            } catch (\Throwable) {
-                return Response::davError(502);
+            } catch (Throwable $e) {
+                return $this->upstreamFailure('caldav.propfind_events', $e, $collection);
             }
 
             foreach ($resources as $res) {
@@ -255,8 +258,8 @@ final class GoogleCalDavController
 
         try {
             $resource = $this->bridge->getSingleCalDavResource($collection['upstream'], $resourceId);
-        } catch (\Throwable) {
-            return Response::davError(502);
+        } catch (Throwable $e) {
+            return $this->upstreamFailure('caldav.get_event', $e, $collection);
         }
 
         if ($resource === null) {
@@ -300,11 +303,11 @@ final class GoogleCalDavController
 
         try {
             $result = $this->bridge->putRawCalDavEvent($collection['upstream'], $resourceId, $rawIcs, $ifMatchArg);
-        } catch (RuntimeException $e) {
-            if ($e->getMessage() === 'READ_ONLY_UPSTREAM') {
+        } catch (Throwable $e) {
+            if ($e instanceof RuntimeException && $e->getMessage() === 'READ_ONLY_UPSTREAM') {
                 return Response::davError(403, '<D:need-privileges/>');
             }
-            return Response::davError(502);
+            return $this->upstreamFailure('caldav.put_event', $e, $collection);
         }
 
         $headers = [
@@ -346,11 +349,11 @@ final class GoogleCalDavController
 
         try {
             $this->bridge->deleteRawCalDavEvent($collection['upstream'], $resourceId);
-        } catch (RuntimeException $e) {
-            if ($e->getMessage() === 'READ_ONLY_UPSTREAM') {
+        } catch (Throwable $e) {
+            if ($e instanceof RuntimeException && $e->getMessage() === 'READ_ONLY_UPSTREAM') {
                 return Response::davError(403, '<D:need-privileges/>');
             }
-            return Response::davError(502);
+            return $this->upstreamFailure('caldav.delete_event', $e, $collection);
         }
 
         return Response::noContent();
@@ -401,8 +404,8 @@ final class GoogleCalDavController
                 $timeMax,
                 $wantsData
             );
-        } catch (\Throwable) {
-            return Response::davError(502);
+        } catch (Throwable $e) {
+            return $this->upstreamFailure('caldav.report_query', $e, $collection);
         }
 
         $responsesXml = '';
@@ -461,8 +464,8 @@ final class GoogleCalDavController
 
         try {
             $foundMap = $this->bridge->multigetCalDavResources($collection['upstream'], array_values($resourceIds));
-        } catch (\Throwable) {
-            return Response::davError(502);
+        } catch (Throwable $e) {
+            return $this->upstreamFailure('caldav.report_multiget', $e, $collection);
         }
 
         $responsesXml = '';
@@ -505,8 +508,8 @@ final class GoogleCalDavController
         if (is_array($collection['upstream']) && $incomingToken !== $currentToken) {
             try {
                 $resources = $this->bridge->fetchCalDavResources($collection['upstream'], null, null, $wantsData);
-            } catch (\Throwable) {
-                return Response::davError(502);
+            } catch (Throwable $e) {
+                return $this->upstreamFailure('caldav.sync_collection', $e, $collection);
             }
 
             foreach ($resources as $res) {
@@ -1001,6 +1004,28 @@ final class GoogleCalDavController
             $trimmed = substr($trimmed, 0, -4);
         }
         return $trimmed;
+    }
+
+    /**
+     * @param array<string, mixed> $collection
+     */
+    private function upstreamFailure(string $operation, Throwable $e, array $collection): Response
+    {
+        $up = is_array($collection['upstream'] ?? null) ? $collection['upstream'] : null;
+        $this->upstreamLogger?->logError($operation, $e, [
+            'cal_key' => (string) ($collection['cal_key'] ?? ''),
+            'upstream_id' => $up !== null ? (int) ($up['id'] ?? 0) : null,
+            'upstream_type' => $up !== null ? (string) ($up['type'] ?? '') : null,
+            'upstream_url' => $up !== null ? (string) ($up['url'] ?? '') : null,
+        ]);
+
+        $extraHeaders = [];
+        if ($this->config->getBool('APP_DEBUG', false)) {
+            $sanitized = preg_replace('/[\r\n]+/', ' ', $e->getMessage()) ?? 'Upstream error';
+            $extraHeaders['X-VitaCal-Upstream-Error'] = substr($sanitized, 0, 512);
+        }
+
+        return Response::davError(502, '', $extraHeaders);
     }
 
     private function x(string $value): string

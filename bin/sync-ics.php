@@ -7,6 +7,7 @@ use PsvCal\Config;
 use PsvCal\Database;
 use PsvCal\Service\CalDavClient;
 use PsvCal\Service\IcsSyncService;
+use PsvCal\Support\UpstreamHttpLogger;
 
 if (PHP_SAPI !== 'cli') {
     http_response_code(403);
@@ -25,7 +26,12 @@ $force = array_key_exists('force', $options);
 
 $config = new Config($baseDir);
 $database = new Database($config);
-$syncService = new IcsSyncService($database->connection(), new CalDavClient());
+$upstreamLogger = new UpstreamHttpLogger(
+    $config->getBool('UPSTREAM_LOG_ENABLED', false),
+    $config->resolvePath($config->get('UPSTREAM_LOG_PATH', 'storage/logs/upstream.jsonl')),
+    'cli-' . bin2hex(random_bytes(6))
+);
+$syncService = new IcsSyncService($database->connection(), new CalDavClient(null, $upstreamLogger));
 
 $startedAt = Database::nowUtc();
 fwrite(STDOUT, sprintf("[%s] Starting ICS subscription sync%s%s\n",
