@@ -393,6 +393,94 @@ final class IcsConverter
     }
 
     /**
+     * Extracts indexed metadata (UID, UTC start/end bounds, recurring flag) from a single CalDAV ICS resource.
+     *
+     * @return array{uid: string, dtstart_utc: ?string, dtend_utc: ?string, is_recurring: bool}
+     */
+    public function extractCalDavResourceMeta(string $icsData, string $fallbackUid): array
+    {
+        $uid = $fallbackUid;
+        $minStart = null;
+        $maxEnd = null;
+        $isRecurring = false;
+
+        try {
+            $vcal = Reader::read($icsData, Reader::OPTION_FORGIVING | Reader::OPTION_IGNORE_INVALID_LINES);
+            if ($vcal instanceof VCalendar && isset($vcal->VEVENT)) {
+                foreach ($vcal->VEVENT as $vevent) {
+                    if (!$vevent instanceof VEvent) {
+                        continue;
+                    }
+                    if (isset($vevent->UID) && trim((string) $vevent->UID) !== '') {
+                        $uid = trim((string) $vevent->UID);
+                    }
+                    if (isset($vevent->RRULE) || isset($vevent->RDATE)) {
+                        $isRecurring = true;
+                    }
+                    if (!isset($vevent->DTSTART)) {
+                        continue;
+                    }
+                    $start = $vevent->DTSTART->getDateTime()->setTimezone(new DateTimeZone('UTC'));
+                    if (isset($vevent->DTEND)) {
+                        $end = $vevent->DTEND->getDateTime()->setTimezone(new DateTimeZone('UTC'));
+                    } elseif (isset($vevent->DURATION)) {
+                        $end = $start->add(Reader::parseDuration((string) $vevent->DURATION));
+                    } else {
+                        $end = !$vevent->DTSTART->hasTime() ? $start->modify('+1 day') : $start->modify('+1 hour');
+                    }
+
+                    if ($minStart === null || $start < $minStart) {
+                        $minStart = $start;
+                    }
+                    if ($maxEnd === null || $end > $maxEnd) {
+                        $maxEnd = $end;
+                    }
+                }
+            }
+        } catch (\Throwable) {
+            $uid = $this->extractPrimaryUid($icsData, $fallbackUid);
+        }
+
+        return [
+            'uid' => $uid,
+            'dtstart_utc' => $minStart?->format('Y-m-d\TH:i:s\Z'),
+            'dtend_utc' => $maxEnd?->format('Y-m-d\TH:i:s\Z'),
+            'is_recurring' => $isRecurring,
+        ];
+    }
+
+    /**
+     * Checks whether a cached single-event ICS resource intersects an optional [timeMin, timeMax] window.
+     */
+    public function matchesRawIcsTimeWindow(
+        string $icsData,
+        ?DateTimeImmutable $timeMin,
+        ?DateTimeImmutable $timeMax
+    ): bool {
+        if ($timeMin === null && $timeMax === null) {
+            return true;
+        }
+
+        try {
+            $vcal = Reader::read($icsData, Reader::OPTION_FORGIVING | Reader::OPTION_IGNORE_INVALID_LINES);
+        } catch (\Throwable) {
+            return true;
+        }
+
+        if (!$vcal instanceof VCalendar || !isset($vcal->VEVENT)) {
+            return false;
+        }
+
+        foreach ($vcal->VEVENT as $vevent) {
+            if ($vevent instanceof VEvent && isset($vevent->DTSTART) && $this->matchesTimeWindow($vevent, $timeMin, $timeMax)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Produces a URL-path-safe CalDAV resource stem (without .ics) from a UID.
      */
     public static function safeResourceId(string $uid): string

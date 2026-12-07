@@ -87,6 +87,228 @@ final class CalDavClient
     }
 
     /**
+     * Discovers VEVENT-capable calendar collections starting from any CalDAV URL
+     * (direct calendar URL, calendar-home URL, principal URL, DAV root like /remote.php/dav, or bare host).
+     *
+     * @return array<int, array{url: string, display_name: string, ctag: ?string, color: ?string, is_birthday: bool}>
+     */
+    public function discoverCalendarCollections(
+        string $inputUrl,
+        ?string $username,
+        ?string $password
+    ): array {
+        $probe = $this->probeDavEndpoint($inputUrl, $username, $password);
+
+        if ($probe['is_calendar']) {
+            return [[
+                'url' => $probe['effective_url'],
+                'display_name' => $probe['display_name'] ?: basename(rtrim((string) parse_url($probe['effective_url'], PHP_URL_PATH), '/')),
+                'ctag' => $probe['ctag'],
+                'color' => $probe['color'],
+                'is_birthday' => $this->isBirthdayCollectionUrl($probe['effective_url']),
+            ]];
+        }
+
+        $homeUrl = $probe['calendar_home_url'];
+        $principalUrl = $probe['principal_url'];
+
+        // RFC 6764 fallback to /.well-known/caldav if initial URL didn't advertise principal or home
+        if ($homeUrl === null && $principalUrl === null) {
+            $parts = parse_url($inputUrl);
+            if (is_array($parts) && !empty($parts['scheme']) && !empty($parts['host'])) {
+                $origin = $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+                $wellKnown = $origin . '/.well-known/caldav';
+                if (rtrim($wellKnown, '/') !== rtrim($inputUrl, '/')) {
+                    $wkProbe = $this->probeDavEndpoint($wellKnown, $username, $password);
+                    if ($wkProbe['is_calendar']) {
+                        return [[
+                            'url' => $wkProbe['effective_url'],
+                            'display_name' => $wkProbe['display_name'] ?: 'Calendar',
+                            'ctag' => $wkProbe['ctag'],
+                            'color' => $wkProbe['color'],
+                            'is_birthday' => $this->isBirthdayCollectionUrl($wkProbe['effective_url']),
+                        ]];
+                    }
+                    $homeUrl = $wkProbe['calendar_home_url'];
+                    $principalUrl = $wkProbe['principal_url'];
+                }
+            }
+        }
+
+        // Step 2: Principal -> calendar-home-set
+        if ($homeUrl === null && $principalUrl !== null) {
+            $pProbe = $this->probeDavEndpoint($principalUrl, $username, $password);
+            $homeUrl = $pProbe['calendar_home_url'];
+        }
+
+        if ($homeUrl === null) {
+            return [];
+        }
+
+        // Step 3: Enumerate calendar collections under calendar-home-set (Depth: 1)
+        $xmlBody = <<<XML
+<?xml version="1.0" encoding="utf-8" ?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ical="http://apple.com/ns/ical/">
+  <d:prop>
+    <d:resourcetype/>
+    <d:displayname/>
+    <c:supported-calendar-component-set/>
+    <cs:getctag/>
+    <ical:calendar-color/>
+  </d:prop>
+</d:propfind>
+XML;
+
+        $options = [
+            'headers' => [
+                'Depth' => '1',
+                'Content-Type' => 'application/xml; charset=utf-8',
+            ],
+            'body' => $xmlBody,
+            'timeout' => 12.0,
+            'connect_timeout' => 6.0,
+        ];
+        if ($username !== null && $username !== '') {
+            $options['auth'] = [$username, $password ?? ''];
+        }
+
+        try {
+            [$resp, $body] = $this->sendRequest('caldav.discover_home', 'PROPFIND', $homeUrl, $options, 'CalDAV home discovery failed');
+        } catch (RuntimeException) {
+            return [];
+        }
+
+        if ($resp->getStatusCode() >= 400) {
+            return [];
+        }
+
+        $effectiveHome = $this->effectiveUrl($homeUrl, $resp);
+        $xml = $this->loadXml($body);
+        if ($xml === null) {
+            return [];
+        }
+
+        $responses = $xml->xpath("//*[local-name()='response']");
+        if (!is_array($responses)) {
+            return [];
+        }
+
+        $found = [];
+        foreach ($responses as $node) {
+            $hrefNodes = $node->xpath("./*[local-name()='href']");
+            $rawHref = is_array($hrefNodes) && $hrefNodes !== [] ? trim((string) $hrefNodes[0]) : '';
+            if ($rawHref === '') {
+                continue;
+            }
+
+            $okProps = $this->extractOkPropNodes($node);
+            if ($okProps === []) {
+                continue;
+            }
+
+            $isCalendar = false;
+            $isScheduleBox = false;
+            $hasCompSet = false;
+            $supportsVevent = false;
+            $displayName = '';
+            $ctag = null;
+            $color = null;
+
+            foreach ($okProps as $propContainer) {
+                $rtCal = $propContainer->xpath("./*[local-name()='resourcetype']/*[local-name()='calendar']");
+                if (is_array($rtCal) && $rtCal !== []) {
+                    $isCalendar = true;
+                }
+                $rtBox = $propContainer->xpath("./*[local-name()='resourcetype']/*[local-name()='schedule-inbox' or local-name()='schedule-outbox']");
+                if (is_array($rtBox) && $rtBox !== []) {
+                    $isScheduleBox = true;
+                }
+
+                $compSet = $propContainer->xpath("./*[local-name()='supported-calendar-component-set']/*[local-name()='comp']");
+                if (is_array($compSet) && $compSet !== []) {
+                    $hasCompSet = true;
+                    foreach ($compSet as $comp) {
+                        $attrs = $comp->attributes();
+                        $nameAttr = $attrs !== null && isset($attrs['name']) ? strtoupper(trim((string) $attrs['name'])) : '';
+                        if ($nameAttr === 'VEVENT') {
+                            $supportsVevent = true;
+                        }
+                    }
+                }
+
+                $dn = $propContainer->xpath("./*[local-name()='displayname']");
+                if (is_array($dn) && $dn !== [] && trim((string) $dn[0]) !== '') {
+                    $displayName = trim((string) $dn[0]);
+                }
+
+                $ct = $propContainer->xpath("./*[local-name()='getctag']");
+                if (is_array($ct) && $ct !== [] && trim((string) $ct[0]) !== '') {
+                    $ctag = trim((string) $ct[0]);
+                }
+
+                $col = $propContainer->xpath("./*[local-name()='calendar-color']");
+                if (is_array($col) && $col !== [] && trim((string) $col[0]) !== '') {
+                    $color = trim((string) $col[0]);
+                }
+            }
+
+            if (!$isCalendar || $isScheduleBox) {
+                continue;
+            }
+            if ($hasCompSet && !$supportsVevent) {
+                continue;
+            }
+
+            $resolvedUrl = $this->resolveHref($effectiveHome, $rawHref);
+            if (!str_ends_with($resolvedUrl, '/')) {
+                $resolvedUrl .= '/';
+            }
+            if ($displayName === '') {
+                $displayName = rawurldecode(basename(rtrim((string) parse_url($resolvedUrl, PHP_URL_PATH), '/')));
+            }
+
+            $found[] = [
+                'url' => $resolvedUrl,
+                'display_name' => $displayName,
+                'ctag' => $ctag,
+                'color' => $color,
+                'is_birthday' => $this->isBirthdayCollectionUrl($resolvedUrl),
+            ];
+        }
+
+        // Prioritize non-birthday calendars, and personal/default calendar slugs first
+        usort($found, static function (array $a, array $b): int {
+            $score = static function (array $item): int {
+                if ($item['is_birthday']) {
+                    return 100;
+                }
+                $slug = strtolower(basename(rtrim((string) parse_url($item['url'], PHP_URL_PATH), '/')));
+                if (in_array($slug, ['personal', 'default', 'calendar', 'home'], true)) {
+                    return 0;
+                }
+                return 10;
+            };
+            return $score($a) <=> $score($b);
+        });
+
+        return $found;
+    }
+
+    /**
+     * Resolves any CalDAV URL to its primary VEVENT calendar collection descriptor.
+     *
+     * @return array{url: string, display_name: string, ctag: ?string, color: ?string, is_birthday: bool}|null
+     */
+    public function resolvePrimaryCalendarUrl(
+        string $inputUrl,
+        ?string $username,
+        ?string $password
+    ): ?array {
+        $collections = $this->discoverCalendarCollections($inputUrl, $username, $password);
+        return $collections[0] ?? null;
+    }
+
+    /**
      * Fetches the upstream CalDAV collection's cs:getctag property via PROPFIND Depth: 0.
      */
     public function propfindCollectionCtag(
@@ -126,22 +348,29 @@ XML;
             return null;
         }
 
-        $prev = libxml_use_internal_errors(true);
-        $xml = simplexml_load_string($body);
-        libxml_clear_errors();
-        libxml_use_internal_errors($prev);
-
-        if ($xml === false) {
+        $xml = $this->loadXml($body);
+        if ($xml === null) {
             return null;
         }
 
-        $nodes = $xml->xpath("//*[local-name()='getctag']");
-        if (!is_array($nodes) || $nodes === []) {
+        $responses = $xml->xpath("//*[local-name()='response']");
+        if (!is_array($responses)) {
             return null;
         }
 
-        $ctag = trim((string) $nodes[0]);
-        return $ctag !== '' ? $ctag : null;
+        foreach ($responses as $respNode) {
+            foreach ($this->extractOkPropNodes($respNode) as $propContainer) {
+                $nodes = $propContainer->xpath("./*[local-name()='getctag']");
+                if (is_array($nodes) && $nodes !== []) {
+                    $ctag = trim((string) $nodes[0]);
+                    if ($ctag !== '') {
+                        return $ctag;
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -157,7 +386,7 @@ XML;
         ?DateTimeImmutable $timeMax = null,
         bool $includeCalendarData = true
     ): array {
-        $timeRangeXml = '';
+        $veventFilterXml = '<c:comp-filter name="VEVENT"/>';
         if ($timeMin !== null || $timeMax !== null) {
             $attrs = '';
             if ($timeMin !== null) {
@@ -166,7 +395,7 @@ XML;
             if ($timeMax !== null) {
                 $attrs .= ' end="' . $timeMax->setTimezone(new DateTimeZone('UTC'))->format('Ymd\THis\Z') . '"';
             }
-            $timeRangeXml = '<c:time-range' . $attrs . '/>';
+            $veventFilterXml = "<c:comp-filter name=\"VEVENT\">\n        <c:time-range{$attrs}/>\n      </c:comp-filter>";
         }
 
         $calDataProp = $includeCalendarData ? "\n    <c:calendar-data/>" : '';
@@ -179,9 +408,7 @@ XML;
   </d:prop>
   <c:filter>
     <c:comp-filter name="VCALENDAR">
-      <c:comp-filter name="VEVENT">
-        {$timeRangeXml}
-      </c:comp-filter>
+      {$veventFilterXml}
     </c:comp-filter>
   </c:filter>
 </c:calendar-query>
@@ -204,7 +431,7 @@ XML;
             throw new RuntimeException('CalDAV REPORT returned HTTP ' . $resp->getStatusCode());
         }
 
-        return $this->parseMultiStatusCalendarData($body, $collectionUrl, $includeCalendarData);
+        return $this->parseMultiStatusCalendarData($body, $this->effectiveUrl($collectionUrl, $resp), $includeCalendarData);
     }
 
     /**
@@ -440,6 +667,183 @@ XML;
         }
 
         return $items;
+    }
+
+    /**
+     * Probes a single DAV URL with PROPFIND Depth: 0 to detect calendar collection,
+     * calendar-home-set, or current-user-principal.
+     *
+     * @return array{
+     *     effective_url: string,
+     *     is_calendar: bool,
+     *     principal_url: ?string,
+     *     calendar_home_url: ?string,
+     *     display_name: string,
+     *     ctag: ?string,
+     *     color: ?string
+     * }
+     */
+    private function probeDavEndpoint(string $url, ?string $username, ?string $password): array
+    {
+        $empty = [
+            'effective_url' => $url,
+            'is_calendar' => false,
+            'principal_url' => null,
+            'calendar_home_url' => null,
+            'display_name' => '',
+            'ctag' => null,
+            'color' => null,
+        ];
+
+        $xmlBody = <<<XML
+<?xml version="1.0" encoding="utf-8" ?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ical="http://apple.com/ns/ical/">
+  <d:prop>
+    <d:resourcetype/>
+    <d:displayname/>
+    <d:current-user-principal/>
+    <c:calendar-home-set/>
+    <cs:getctag/>
+    <ical:calendar-color/>
+  </d:prop>
+</d:propfind>
+XML;
+
+        $options = [
+            'headers' => [
+                'Depth' => '0',
+                'Content-Type' => 'application/xml; charset=utf-8',
+            ],
+            'body' => $xmlBody,
+            'timeout' => 10.0,
+            'connect_timeout' => 6.0,
+        ];
+        if ($username !== null && $username !== '') {
+            $options['auth'] = [$username, $password ?? ''];
+        }
+
+        try {
+            [$resp, $body] = $this->sendRequest('caldav.discover_probe', 'PROPFIND', $url, $options, 'CalDAV probe failed');
+        } catch (RuntimeException) {
+            return $empty;
+        }
+
+        if ($resp->getStatusCode() >= 400) {
+            return $empty;
+        }
+
+        $effective = $this->effectiveUrl($url, $resp);
+        $result = $empty;
+        $result['effective_url'] = $effective;
+
+        $xml = $this->loadXml($body);
+        if ($xml === null) {
+            return $result;
+        }
+
+        $responses = $xml->xpath("//*[local-name()='response']");
+        if (!is_array($responses)) {
+            return $result;
+        }
+
+        foreach ($responses as $respNode) {
+            foreach ($this->extractOkPropNodes($respNode) as $propContainer) {
+                $rtCal = $propContainer->xpath("./*[local-name()='resourcetype']/*[local-name()='calendar']");
+                if (is_array($rtCal) && $rtCal !== []) {
+                    $result['is_calendar'] = true;
+                }
+
+                $dn = $propContainer->xpath("./*[local-name()='displayname']");
+                if (is_array($dn) && $dn !== [] && trim((string) $dn[0]) !== '') {
+                    $result['display_name'] = trim((string) $dn[0]);
+                }
+
+                $ct = $propContainer->xpath("./*[local-name()='getctag']");
+                if (is_array($ct) && $ct !== [] && trim((string) $ct[0]) !== '') {
+                    $result['ctag'] = trim((string) $ct[0]);
+                }
+
+                $col = $propContainer->xpath("./*[local-name()='calendar-color']");
+                if (is_array($col) && $col !== [] && trim((string) $col[0]) !== '') {
+                    $result['color'] = trim((string) $col[0]);
+                }
+
+                $cup = $propContainer->xpath("./*[local-name()='current-user-principal']/*[local-name()='href']");
+                if (is_array($cup) && $cup !== [] && trim((string) $cup[0]) !== '') {
+                    $result['principal_url'] = $this->resolveHref($effective, trim((string) $cup[0]));
+                }
+
+                $chs = $propContainer->xpath("./*[local-name()='calendar-home-set']/*[local-name()='href']");
+                if (is_array($chs) && $chs !== [] && trim((string) $chs[0]) !== '') {
+                    $result['calendar_home_url'] = $this->resolveHref($effective, trim((string) $chs[0]));
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Returns only <prop> containers inside <propstat> blocks whose <status> is HTTP 2xx.
+     *
+     * @return array<int, \SimpleXMLElement>
+     */
+    private function extractOkPropNodes(\SimpleXMLElement $responseNode): array
+    {
+        $propstats = $responseNode->xpath("./*[local-name()='propstat']");
+        if (!is_array($propstats)) {
+            return [];
+        }
+
+        $okProps = [];
+        foreach ($propstats as $ps) {
+            $statusNodes = $ps->xpath("./*[local-name()='status']");
+            if (is_array($statusNodes) && $statusNodes !== []) {
+                $statusLine = trim((string) $statusNodes[0]);
+                if (preg_match('/\s2\d\d\b/', $statusLine) !== 1) {
+                    continue;
+                }
+            }
+            $propNodes = $ps->xpath("./*[local-name()='prop']");
+            if (is_array($propNodes)) {
+                foreach ($propNodes as $p) {
+                    $okProps[] = $p;
+                }
+            }
+        }
+
+        return $okProps;
+    }
+
+    private function effectiveUrl(string $originalUrl, ResponseInterface $response): string
+    {
+        $hist = $response->getHeader('X-Guzzle-Redirect-History');
+        if ($hist !== []) {
+            $last = end($hist);
+            if (is_string($last) && $last !== '') {
+                return $last;
+            }
+        }
+        return $originalUrl;
+    }
+
+    private function loadXml(string $xmlString): ?\SimpleXMLElement
+    {
+        if (trim($xmlString) === '') {
+            return null;
+        }
+        $prev = libxml_use_internal_errors(true);
+        $xml = simplexml_load_string($xmlString);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+
+        return $xml instanceof \SimpleXMLElement ? $xml : null;
+    }
+
+    private function isBirthdayCollectionUrl(string $url): bool
+    {
+        $path = strtolower((string) parse_url($url, PHP_URL_PATH));
+        return str_contains($path, 'contact_birthdays') || str_contains($path, '/birthdays');
     }
 
     private function resolveHref(string $baseUrl, string $href): string

@@ -8,7 +8,7 @@ use Doctrine\DBAL\Connection;
 use PsvCal\Database;
 use PsvCal\Http\Request;
 use PsvCal\Http\Response;
-use PsvCal\Service\IcsSyncService;
+use PsvCal\Service\UpstreamSyncService;
 use PsvCal\Support\Crypto;
 
 /**
@@ -31,7 +31,7 @@ final class WebUiController
     public function __construct(
         private Connection $db,
         private Crypto $crypto,
-        private IcsSyncService $icsSyncService
+        private UpstreamSyncService $syncService
     ) {
     }
 
@@ -45,7 +45,7 @@ final class WebUiController
                 . '<div class="row justify-content-center"><div class="col-md-8 col-lg-6">'
                 . '<div class="card shadow-sm"><div class="card-body p-4 text-center">'
                 . '<h1 class="h3 mb-3">PSVCal 控制台</h1>'
-                . '<p class="text-body-secondary mb-4">为 PS Vita 原生日历提供 CalDAV（双向读写）与外部 ICS / Webcal（只读定时订阅）协议桥接。</p>'
+                . '<p class="text-body-secondary mb-4">为 PS Vita 原生日历提供 CalDAV（读缓存 + 写透传）与外部 ICS / Webcal（只读定时订阅）协议桥接。</p>'
                 . '<a class="btn btn-primary btn-lg" href="/auth/github">使用 GitHub 登录 / Sign in with GitHub</a>'
                 . '</div></div></div></div>';
 
@@ -57,13 +57,11 @@ final class WebUiController
         $tokens = $this->fetchActiveTokens($userId);
         $csrf = $this->csrfToken();
 
-        $icsIds = [];
+        $allUpstreamIds = [];
         foreach ($upstreams as $up) {
-            if (($up['type'] ?? '') === 'ics') {
-                $icsIds[] = (int) $up['id'];
-            }
+            $allUpstreamIds[] = (int) $up['id'];
         }
-        $icsMetaMap = $this->icsSyncService->getCacheMetaMap($icsIds);
+        $syncMetaMap = $this->syncService->getSyncStateMap($allUpstreamIds);
 
         $rowsHtml = '';
         if ($upstreams === []) {
@@ -81,33 +79,31 @@ final class WebUiController
                         : '<span class="badge text-bg-secondary">CalDAV · 可读写</span>')
                     : '<span class="badge text-bg-info">ICS · 只读订阅</span>';
 
-                $syncInfoHtml = '';
+                $meta = $syncMetaMap[$id] ?? null;
+                if ($meta === null) {
+                    $syncInfoHtml = '<div class="small text-body-secondary mt-1">缓存状态：<span class="badge text-bg-light border">等待首次同步</span></div>';
+                } else {
+                    $st = (string) ($meta['last_status'] ?? 'pending');
+                    $cnt = (int) ($meta['event_count'] ?? 0);
+                    $fetched = (string) ($meta['last_fetched_at'] ?? '');
+                    if ($st === 'error') {
+                        $syncInfoHtml = '<div class="small text-danger mt-1">上次同步失败（保留旧缓存 ' . $cnt . ' 条）：'
+                            . $this->e((string) ($meta['last_error'] ?? '')) . '</div>';
+                    } else {
+                        $syncInfoHtml = '<div class="small text-success mt-1">已缓存 ' . $cnt . ' 条事件'
+                            . ($fetched !== '' ? ' · 更新于 ' . $this->e($fetched) : '') . '</div>';
+                    }
+                }
+
                 $extraActionBtn = '';
                 if ($isCalDav && !$isDefault) {
-                    $extraActionBtn = '<form method="POST" action="/upstreams/' . $id . '/default" class="d-inline">'
+                    $extraActionBtn .= '<form method="POST" action="/upstreams/' . $id . '/default" class="d-inline">'
                         . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
                         . '<button class="btn btn-outline-primary btn-sm" type="submit">设为默认写入</button></form> ';
-                } elseif (!$isCalDav) {
-                    $meta = $icsMetaMap[$id] ?? null;
-                    if ($meta === null) {
-                        $syncInfoHtml = '<div class="small text-body-secondary mt-1">缓存状态：<span class="badge text-bg-light border">等待首次拉取</span></div>';
-                    } else {
-                        $st = (string) ($meta['last_status'] ?? 'pending');
-                        $cnt = (int) ($meta['event_count'] ?? 0);
-                        $fetched = (string) ($meta['last_fetched_at'] ?? '');
-                        if ($st === 'error') {
-                            $syncInfoHtml = '<div class="small text-danger mt-1">上次拉取失败（保留旧缓存 ' . $cnt . ' 条）：'
-                                . $this->e((string) ($meta['last_error'] ?? '')) . '</div>';
-                        } else {
-                            $syncInfoHtml = '<div class="small text-success mt-1">已缓存 ' . $cnt . ' 条事件'
-                                . ($fetched !== '' ? ' · 更新于 ' . $this->e($fetched) : '') . '</div>';
-                        }
-                    }
-
-                    $extraActionBtn = '<form method="POST" action="/upstreams/' . $id . '/sync" class="d-inline">'
-                        . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-                        . '<button class="btn btn-outline-secondary btn-sm" type="submit">立即拉取</button></form> ';
                 }
+                $extraActionBtn .= '<form method="POST" action="/upstreams/' . $id . '/sync" class="d-inline">'
+                    . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
+                    . '<button class="btn btn-outline-secondary btn-sm" type="submit">立即同步</button></form> ';
 
                 $rowsHtml .= '<div class="list-group-item px-0">'
                     . '<div class="d-flex flex-wrap justify-content-between align-items-start gap-2">'
@@ -416,16 +412,29 @@ final class WebUiController
             }
         );
 
-        if ($type === 'ics' && $newId > 0) {
-            $syncRes = $this->icsSyncService->syncUpstream([
+        if ($newId > 0) {
+            $syncRes = $this->syncService->syncUpstream([
                 'id' => $newId,
+                'type' => $type,
                 'name' => $name,
                 'url' => $url,
+                'username' => $type === 'caldav' && $username !== '' ? $username : null,
+                'password_enc' => $passwordEnc,
             ], true);
+
             if ($syncRes['status'] === 'error') {
-                $this->flash('warning', '已保存 ICS 订阅，但首次拉取失败（Cron 后续将重试）：' . ($syncRes['error'] ?? ''));
+                $this->flash(
+                    'warning',
+                    sprintf('已保存上游「%s」，但首次同步失败（定时任务后续将重试）：%s', $name, $syncRes['error'] ?? '')
+                );
             } else {
-                $this->flash('success', sprintf('已添加 ICS 订阅「%s」并缓存 %d 条事件。', $name, $syncRes['event_count']));
+                $extraNote = !empty($syncRes['resolved_url'])
+                    ? '（已自动发现日历集合：' . $syncRes['resolved_url'] . '）'
+                    : '';
+                $this->flash(
+                    'success',
+                    sprintf('已添加上游「%s」并缓存 %d 条事件。%s', $name, $syncRes['event_count'], $extraNote)
+                );
             }
         } else {
             $this->flash('success', sprintf('已添加上游日历「%s」。', $name));
@@ -435,7 +444,7 @@ final class WebUiController
     }
 
     /**
-     * Triggers an immediate ICS pull for a single upstream owned by the signed-in user.
+     * Triggers an immediate upstream sync (CalDAV or ICS) for a single upstream owned by the signed-in user.
      *
      * @param array<string, string> $params
      */
@@ -451,24 +460,28 @@ final class WebUiController
             ->from('upstreams')
             ->where('id = :id')
             ->andWhere('user_id = :uid')
-            ->andWhere('type = :type')
             ->setParameter('id', (int) ($params['id'] ?? 0))
             ->setParameter('uid', (int) $user['id'])
-            ->setParameter('type', 'ics')
             ->setMaxResults(1)
             ->executeQuery()
             ->fetchAssociative();
 
         if (!is_array($upstream)) {
-            $this->flash('danger', '未找到对应的 ICS 订阅源。');
+            $this->flash('danger', '未找到对应的上游日历。');
             return Response::redirect('/');
         }
 
-        $res = $this->icsSyncService->syncUpstream($upstream, true);
+        $res = $this->syncService->syncUpstream($upstream, true);
         if ($res['status'] === 'error') {
-            $this->flash('danger', '拉取失败：' . ($res['error'] ?? '未知错误'));
+            $this->flash('danger', '同步失败：' . ($res['error'] ?? '未知错误'));
         } else {
-            $this->flash('success', sprintf('已同步「%s」：%d 条事件已更新至缓存。', $res['name'], $res['event_count']));
+            $extraNote = !empty($res['resolved_url'])
+                ? '（已自动修正为日历集合地址：' . $res['resolved_url'] . '）'
+                : '';
+            $this->flash(
+                'success',
+                sprintf('已同步「%s」：%d 条事件已更新至本地缓存。%s', $res['name'], $res['event_count'], $extraNote)
+            );
         }
 
         return Response::redirect('/');
@@ -491,9 +504,9 @@ final class WebUiController
         ]);
 
         if ($deleted > 0) {
-            $this->db->delete('ics_cache', ['upstream_id' => $id]);
-            $this->db->delete('event_map', ['upstream_id' => $id]);
-            $this->flash('success', '已删除上游日历。');
+            $this->db->delete('upstream_sync_state', ['upstream_id' => $id]);
+            $this->db->delete('cached_events', ['upstream_id' => $id]);
+            $this->flash('success', '已删除上游日历及本地缓存。');
         }
 
         return Response::redirect('/');

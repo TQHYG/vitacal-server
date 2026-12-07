@@ -62,30 +62,39 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user_id ON oauth_tokens (user_id);
 
-CREATE TABLE IF NOT EXISTS event_map (
+-- Cached CalDAV individual event resources (read-through cache + write-through href/etag map).
+CREATE TABLE IF NOT EXISTS cached_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     upstream_id INTEGER NOT NULL,
-    google_event_id VARCHAR(128) NOT NULL,
+    resource_id VARCHAR(191) NOT NULL,
+    google_event_id VARCHAR(191) NOT NULL,
     ical_uid VARCHAR(255) NOT NULL,
     caldav_href TEXT NOT NULL,
     etag VARCHAR(255) DEFAULT NULL,
+    raw_ics TEXT NOT NULL,
+    dtstart_utc VARCHAR(32) DEFAULT NULL,
+    dtend_utc VARCHAR(32) DEFAULT NULL,
+    is_recurring INTEGER NOT NULL DEFAULT 0,
     updated_at VARCHAR(32) NOT NULL,
-    UNIQUE (upstream_id, google_event_id)
+    UNIQUE (upstream_id, resource_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_event_map_ical_uid ON event_map (upstream_id, ical_uid);
+CREATE INDEX IF NOT EXISTS idx_cached_events_up_gid ON cached_events (upstream_id, google_event_id);
+CREATE INDEX IF NOT EXISTS idx_cached_events_up_uid ON cached_events (upstream_id, ical_uid);
 
--- Cached ICS payloads populated by bin/sync-ics.php (cron) or on-demand fallback.
--- Note: For MySQL with large ICS feeds, MEDIUMTEXT/LONGTEXT is recommended for raw_ics.
-CREATE TABLE IF NOT EXISTS ics_cache (
+-- Unified sync metadata & ICS payload cache for both CalDAV and ICS/Webcal upstreams.
+-- Populated by bin/sync-upstreams.php (cron), WebUI manual sync, or write-through updates.
+-- Note: On MySQL/MariaDB, Doctrine DBAL automatically uses MEDIUMTEXT for raw_ics.
+CREATE TABLE IF NOT EXISTS upstream_sync_state (
     upstream_id INTEGER PRIMARY KEY,
-    raw_ics TEXT NOT NULL,
+    raw_ics TEXT DEFAULT NULL,
+    ctag VARCHAR(255) DEFAULT NULL,
     etag VARCHAR(255) DEFAULT NULL,
     last_modified VARCHAR(255) DEFAULT NULL,
     content_hash VARCHAR(64) DEFAULT NULL,
     event_count INTEGER NOT NULL DEFAULT 0,
     last_fetched_at VARCHAR(32) DEFAULT NULL,
-    last_status VARCHAR(32) NOT NULL DEFAULT 'pending', -- 'ok' | 'not_modified' | 'error'
+    last_status VARCHAR(32) NOT NULL DEFAULT 'pending', -- 'ok' | 'not_modified' | 'error' | 'pending'
     last_error TEXT DEFAULT NULL,
     updated_at VARCHAR(32) NOT NULL
 );

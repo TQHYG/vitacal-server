@@ -232,42 +232,51 @@ final class Database
         $tokens->addUniqueIndex(['refresh_token'], 'uniq_oauth_refresh_token');
         $tokens->addIndex(['user_id'], 'idx_oauth_tokens_user_id');
 
-        $eventMap = $schema->createTable('event_map');
-        $eventMap->addColumn('id', Types::INTEGER, ['autoincrement' => true]);
-        $eventMap->addColumn('upstream_id', Types::INTEGER);
-        $eventMap->addColumn('google_event_id', Types::STRING, ['length' => 128]);
-        $eventMap->addColumn('ical_uid', Types::STRING, ['length' => 255]);
-        $eventMap->addColumn('caldav_href', Types::TEXT);
-        $eventMap->addColumn('etag', Types::STRING, ['length' => 255, 'notnull' => false]);
-        $eventMap->addColumn('updated_at', Types::STRING, ['length' => 32]);
-        $eventMap->setPrimaryKey(['id']);
-        $eventMap->addUniqueIndex(['upstream_id', 'google_event_id'], 'uniq_event_map_up_gid');
-        $eventMap->addIndex(['upstream_id', 'ical_uid'], 'idx_event_map_ical_uid');
+        $cachedEvents = $schema->createTable('cached_events');
+        $cachedEvents->addColumn('id', Types::INTEGER, ['autoincrement' => true]);
+        $cachedEvents->addColumn('upstream_id', Types::INTEGER);
+        $cachedEvents->addColumn('resource_id', Types::STRING, ['length' => 191]);
+        $cachedEvents->addColumn('google_event_id', Types::STRING, ['length' => 191]);
+        $cachedEvents->addColumn('ical_uid', Types::STRING, ['length' => 255]);
+        $cachedEvents->addColumn('caldav_href', Types::TEXT);
+        $cachedEvents->addColumn('etag', Types::STRING, ['length' => 255, 'notnull' => false]);
+        $cachedEvents->addColumn('raw_ics', Types::TEXT, ['length' => 16777215]);
+        $cachedEvents->addColumn('dtstart_utc', Types::STRING, ['length' => 32, 'notnull' => false]);
+        $cachedEvents->addColumn('dtend_utc', Types::STRING, ['length' => 32, 'notnull' => false]);
+        $cachedEvents->addColumn('is_recurring', Types::INTEGER, ['default' => 0]);
+        $cachedEvents->addColumn('updated_at', Types::STRING, ['length' => 32]);
+        $cachedEvents->setPrimaryKey(['id']);
+        $cachedEvents->addUniqueIndex(['upstream_id', 'resource_id'], 'uniq_cached_events_up_res');
+        $cachedEvents->addIndex(['upstream_id', 'google_event_id'], 'idx_cached_events_up_gid');
+        $cachedEvents->addIndex(['upstream_id', 'ical_uid'], 'idx_cached_events_up_uid');
 
-        $icsCache = $schema->createTable('ics_cache');
-        $icsCache->addColumn('upstream_id', Types::INTEGER);
-        $icsCache->addColumn('raw_ics', Types::TEXT, ['length' => 16777215]);
-        $icsCache->addColumn('etag', Types::STRING, ['length' => 255, 'notnull' => false]);
-        $icsCache->addColumn('last_modified', Types::STRING, ['length' => 255, 'notnull' => false]);
-        $icsCache->addColumn('content_hash', Types::STRING, ['length' => 64, 'notnull' => false]);
-        $icsCache->addColumn('event_count', Types::INTEGER, ['default' => 0]);
-        $icsCache->addColumn('last_fetched_at', Types::STRING, ['length' => 32, 'notnull' => false]);
-        $icsCache->addColumn('last_status', Types::STRING, ['length' => 32, 'default' => 'pending']);
-        $icsCache->addColumn('last_error', Types::TEXT, ['notnull' => false]);
-        $icsCache->addColumn('updated_at', Types::STRING, ['length' => 32]);
-        $icsCache->setPrimaryKey(['upstream_id']);
+        $syncState = $schema->createTable('upstream_sync_state');
+        $syncState->addColumn('upstream_id', Types::INTEGER);
+        $syncState->addColumn('raw_ics', Types::TEXT, ['length' => 16777215, 'notnull' => false]);
+        $syncState->addColumn('ctag', Types::STRING, ['length' => 255, 'notnull' => false]);
+        $syncState->addColumn('etag', Types::STRING, ['length' => 255, 'notnull' => false]);
+        $syncState->addColumn('last_modified', Types::STRING, ['length' => 255, 'notnull' => false]);
+        $syncState->addColumn('content_hash', Types::STRING, ['length' => 64, 'notnull' => false]);
+        $syncState->addColumn('event_count', Types::INTEGER, ['default' => 0]);
+        $syncState->addColumn('last_fetched_at', Types::STRING, ['length' => 32, 'notnull' => false]);
+        $syncState->addColumn('last_status', Types::STRING, ['length' => 32, 'default' => 'pending']);
+        $syncState->addColumn('last_error', Types::TEXT, ['notnull' => false]);
+        $syncState->addColumn('updated_at', Types::STRING, ['length' => 32]);
+        $syncState->setPrimaryKey(['upstream_id']);
 
         return $schema;
     }
 
     /**
-     * Automatically creates any missing tables across SQLite / MySQL / MariaDB / PostgreSQL.
+     * Automatically creates any missing tables across SQLite / MySQL / MariaDB / PostgreSQL,
+     * and migrates legacy ics_cache rows into upstream_sync_state if newly initialized.
      */
     private function ensureSchema(): void
     {
         $schemaManager = $this->connection->createSchemaManager();
         $platform = $this->connection->getDatabasePlatform();
         $schema = self::buildSchema();
+        $createdSyncState = false;
 
         foreach ($schema->getTables() as $table) {
             if ($schemaManager->tablesExist([$table->getName()])) {
@@ -276,7 +285,65 @@ final class Database
             foreach ($platform->getCreateTableSQL($table) as $sql) {
                 $this->connection->executeStatement($sql);
             }
+            if ($table->getName() === 'upstream_sync_state') {
+                $createdSyncState = true;
+            }
         }
+
+        if ($createdSyncState && $schemaManager->tablesExist(['ics_cache'])) {
+            $this->copyLegacyIcsCache();
+        }
+    }
+
+    /**
+     * Copies legacy ics_cache entries into upstream_sync_state without overwriting existing rows.
+     */
+    public function copyLegacyIcsCache(): int
+    {
+        $schemaManager = $this->connection->createSchemaManager();
+        if (!$schemaManager->tablesExist(['ics_cache']) || !$schemaManager->tablesExist(['upstream_sync_state'])) {
+            return 0;
+        }
+
+        $rows = $this->connection->createQueryBuilder()
+            ->select('*')
+            ->from('ics_cache')
+            ->executeQuery()
+            ->fetchAllAssociative();
+
+        $migrated = 0;
+        foreach ($rows as $row) {
+            $uid = (int) $row['upstream_id'];
+            $exists = $this->connection->createQueryBuilder()
+                ->select('upstream_id')
+                ->from('upstream_sync_state')
+                ->where('upstream_id = :uid')
+                ->setParameter('uid', $uid)
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchOne();
+
+            if ($exists !== false) {
+                continue;
+            }
+
+            $this->connection->insert('upstream_sync_state', [
+                'upstream_id' => $uid,
+                'raw_ics' => $row['raw_ics'] ?? null,
+                'ctag' => null,
+                'etag' => $row['etag'] ?? null,
+                'last_modified' => $row['last_modified'] ?? null,
+                'content_hash' => $row['content_hash'] ?? null,
+                'event_count' => (int) ($row['event_count'] ?? 0),
+                'last_fetched_at' => $row['last_fetched_at'] ?? null,
+                'last_status' => (string) ($row['last_status'] ?? 'pending'),
+                'last_error' => $row['last_error'] ?? null,
+                'updated_at' => (string) ($row['updated_at'] ?? self::nowUtc()),
+            ]);
+            $migrated++;
+        }
+
+        return $migrated;
     }
 
     public static function nowUtc(): string

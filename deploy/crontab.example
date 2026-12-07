@@ -1,4 +1,5 @@
-# Periodically fetch all enabled external ICS/Webcal subscriptions into ics_cache.
+# Periodically refresh local caches for all enabled CalDAV & ICS/Webcal upstreams
+# into cached_events and upstream_sync_state (write-through updates happen immediately).
 # Adjust paths and PHP binary for your server environment.
 
-*/30 * * * * /usr/bin/php /var/www/psvcal-server/bin/sync-ics.php >> /var/www/psvcal-server/storage/logs/ics-sync.log 2>&1
+*/30 * * * * /usr/bin/php /var/www/psvcal-server/bin/sync-upstreams.php >> /var/www/psvcal-server/storage/logs/upstream-sync.log 2>&1

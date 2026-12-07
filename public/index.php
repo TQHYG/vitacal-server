@@ -15,7 +15,7 @@ use PsvCal\Http\Router;
 use PsvCal\Service\CalDavClient;
 use PsvCal\Service\CalendarBridgeService;
 use PsvCal\Service\IcsConverter;
-use PsvCal\Service\IcsSyncService;
+use PsvCal\Service\UpstreamSyncService;
 use PsvCal\Support\Crypto;
 use PsvCal\Support\RequestCaptureLogger;
 use PsvCal\Support\UpstreamHttpLogger;
@@ -58,14 +58,14 @@ try {
 
     $calDavClient = new CalDavClient(null, $upstreamLogger);
     $icsConverter = new IcsConverter();
-    $icsSyncService = new IcsSyncService($db, $calDavClient);
-    $bridgeService = new CalendarBridgeService($db, $crypto, $calDavClient, $icsConverter, $icsSyncService);
+    $syncService = new UpstreamSyncService($db, $crypto, $calDavClient, $icsConverter);
+    $bridgeService = new CalendarBridgeService($db, $crypto, $calDavClient, $icsConverter, $syncService);
 
     $googleOAuth = new GoogleOAuthController($config, $db);
     $googleCalendar = new GoogleCalendarController($db, $bridgeService);
     $googleCalDav = new GoogleCalDavController($config, $db, $bridgeService, $upstreamLogger);
     $githubAuth = new GitHubAuthController($config, $db);
-    $webUi = new WebUiController($db, $crypto, $icsSyncService);
+    $webUi = new WebUiController($db, $crypto, $syncService);
 
     $router = new Router();
 

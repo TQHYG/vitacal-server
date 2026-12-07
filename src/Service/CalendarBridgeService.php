@@ -6,25 +6,25 @@ namespace PsvCal\Service;
 
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection;
-use PsvCal\Database;
 use PsvCal\Support\Crypto;
 use RuntimeException;
 
 /**
- * Routes Google Calendar API v3 operations to the user's configured CalDAV & ICS upstreams.
+ * Routes Google CalDAV v2 and Google Calendar API v3 operations to the user's configured
+ * CalDAV & ICS upstreams using a read-through local cache and immediate write-through updates.
  */
 final class CalendarBridgeService
 {
-    private IcsSyncService $icsSyncService;
+    private UpstreamSyncService $syncService;
 
     public function __construct(
         private Connection $db,
         private Crypto $crypto,
         private CalDavClient $calDavClient,
         private IcsConverter $icsConverter,
-        ?IcsSyncService $icsSyncService = null
+        ?UpstreamSyncService $syncService = null
     ) {
-        $this->icsSyncService = $icsSyncService ?? new IcsSyncService($db, $calDavClient);
+        $this->syncService = $syncService ?? new UpstreamSyncService($db, $crypto, $calDavClient, $icsConverter);
     }
 
     /**
@@ -100,7 +100,6 @@ final class CalendarBridgeService
         }
 
         if ($isPrimaryAlias) {
-            // Prefer the user's default upstream (or first CalDAV, then first enabled upstream)
             $defaultRow = $this->db->createQueryBuilder()
                 ->select('*')
                 ->from('upstreams')
@@ -185,7 +184,7 @@ final class CalendarBridgeService
     }
 
     /**
-     * Fetches events for a given upstream, storing CalDAV href mappings for later updates/deletes.
+     * Fetches Google Calendar API v3 events from local cache (warming cache on first access).
      *
      * @param array<string, mixed> $upstream
      * @return array<int, array<string, mixed>>
@@ -200,7 +199,7 @@ final class CalendarBridgeService
         $type = (string) $upstream['type'];
 
         if ($type === 'ics') {
-            $icsData = $this->icsSyncService->getOrFetchRawIcs($upstream);
+            $icsData = $this->syncService->getOrFetchRawIcs($upstream);
             return $this->icsConverter->parseIcsToGoogleEvents(
                 $icsData,
                 $calendarId,
@@ -210,33 +209,18 @@ final class CalendarBridgeService
             );
         }
 
-        $password = $this->decryptUpstreamPassword($upstream);
-        $resources = $this->calDavClient->reportCalendarEvents(
-            (string) $upstream['url'],
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password,
-            $timeMin,
-            $timeMax
-        );
-
+        $cachedRows = $this->syncService->getOrFetchCalDavEvents($upstream);
         $allEvents = [];
-        foreach ($resources as $res) {
+        foreach ($cachedRows as $row) {
             $parsed = $this->icsConverter->parseIcsToGoogleEvents(
-                $res['ics'],
+                (string) $row['raw_ics'],
                 $calendarId,
                 $singleEvents,
                 $timeMin,
                 $timeMax,
-                $res['etag']
+                is_string($row['etag'] ?? null) ? $row['etag'] : null
             );
             foreach ($parsed as $ev) {
-                $this->upsertEventMap(
-                    (int) $upstream['id'],
-                    (string) $ev['id'],
-                    (string) ($ev['iCalUID'] ?? $ev['id']),
-                    $res['href'],
-                    $res['etag']
-                );
                 $allEvents[] = $ev;
             }
         }
@@ -245,7 +229,7 @@ final class CalendarBridgeService
     }
 
     /**
-     * Creates a new event on a writable CalDAV upstream.
+     * Creates a new event on a writable CalDAV upstream (write-through to upstream + local cache).
      *
      * @param array<string, mixed> $upstream
      * @param array<string, mixed> $googleEvent
@@ -257,47 +241,42 @@ final class CalendarBridgeService
             throw new RuntimeException('READ_ONLY_UPSTREAM');
         }
 
-        $built = $this->icsConverter->googleEventToIcs($googleEvent);
-        $resourceUrl = rtrim((string) $upstream['url'], '/') . '/' . rawurlencode($built['uid']) . '.ics';
+        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
         $password = $this->decryptUpstreamPassword($upstream);
+        $collectionUrl = $this->resolveWritableCollectionUrl($upstream, $username, $password);
 
-        $putResult = $this->calDavClient->putEvent(
-            $resourceUrl,
-            $built['ics'],
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password
-        );
+        $built = $this->icsConverter->googleEventToIcs($googleEvent);
+        $resourceId = IcsConverter::safeResourceId($built['uid']);
+        $resourceUrl = rtrim($collectionUrl, '/') . '/' . rawurlencode($resourceId) . '.ics';
+
+        $putResult = $this->calDavClient->putEvent($resourceUrl, $built['ics'], $username, $password);
+        $etag = $this->normalizeQuotedEtag($putResult['etag'], $built['ics']);
 
         $calendarId = 'cal_' . (int) $upstream['id'];
-        $events = $this->icsConverter->parseIcsToGoogleEvents(
-            $built['ics'],
-            $calendarId,
-            false,
-            null,
-            null,
-            $putResult['etag']
-        );
+        $events = $this->icsConverter->parseIcsToGoogleEvents($built['ics'], $calendarId, false, null, null, $etag);
 
         $created = $events[0] ?? array_merge($googleEvent, [
             'kind' => 'calendar#event',
             'id' => IcsConverter::encodeEventId($built['uid']),
             'iCalUID' => $built['uid'],
-            'etag' => $putResult['etag'] ?: '"' . sha1($built['uid']) . '"',
+            'etag' => $etag,
         ]);
 
-        $this->upsertEventMap(
+        $this->syncService->upsertCachedCalDavEvent(
             (int) $upstream['id'],
+            $resourceId,
             (string) $created['id'],
             $built['uid'],
             $putResult['href'],
-            $putResult['etag']
+            $etag,
+            $built['ics']
         );
 
         return $created;
     }
 
     /**
-     * Updates or patches an event on a writable CalDAV upstream.
+     * Updates or patches an event on a writable CalDAV upstream (write-through to upstream + local cache).
      *
      * @param array<string, mixed> $upstream
      * @param array<string, mixed> $googleEvent
@@ -309,50 +288,47 @@ final class CalendarBridgeService
             throw new RuntimeException('READ_ONLY_UPSTREAM');
         }
 
-        $map = $this->findEventMap((int) $upstream['id'], $eventId);
-        $uid = $map['ical_uid'] ?? ($googleEvent['iCalUID'] ?? $eventId);
-        $resourceUrl = $map['caldav_href']
-            ?? (rtrim((string) $upstream['url'], '/') . '/' . rawurlencode((string) $uid) . '.ics');
+        $upstreamId = (int) $upstream['id'];
+        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
+        $password = $this->decryptUpstreamPassword($upstream);
+        $collectionUrl = $this->resolveWritableCollectionUrl($upstream, $username, $password);
+
+        $cached = $this->syncService->findCachedEvent($upstreamId, $eventId);
+        $uid = $cached['ical_uid'] ?? ($googleEvent['iCalUID'] ?? $eventId);
+        $resourceId = $cached['resource_id'] ?? IcsConverter::safeResourceId((string) $uid);
+        $resourceUrl = ($cached !== null && !empty($cached['caldav_href']))
+            ? (string) $cached['caldav_href']
+            : (rtrim($collectionUrl, '/') . '/' . rawurlencode((string) $resourceId) . '.ics');
 
         $built = $this->icsConverter->googleEventToIcs($googleEvent, (string) $uid);
-        $password = $this->decryptUpstreamPassword($upstream);
+        $putResult = $this->calDavClient->putEvent($resourceUrl, $built['ics'], $username, $password);
+        $etag = $this->normalizeQuotedEtag($putResult['etag'], $built['ics']);
 
-        $putResult = $this->calDavClient->putEvent(
-            $resourceUrl,
-            $built['ics'],
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password
-        );
-
-        $calendarId = 'cal_' . (int) $upstream['id'];
-        $events = $this->icsConverter->parseIcsToGoogleEvents(
-            $built['ics'],
-            $calendarId,
-            false,
-            null,
-            null,
-            $putResult['etag']
-        );
+        $calendarId = 'cal_' . $upstreamId;
+        $events = $this->icsConverter->parseIcsToGoogleEvents($built['ics'], $calendarId, false, null, null, $etag);
 
         $updated = $events[0] ?? array_merge($googleEvent, [
             'kind' => 'calendar#event',
             'id' => $eventId,
             'iCalUID' => $built['uid'],
+            'etag' => $etag,
         ]);
 
-        $this->upsertEventMap(
-            (int) $upstream['id'],
+        $this->syncService->upsertCachedCalDavEvent(
+            $upstreamId,
+            (string) $resourceId,
             (string) $updated['id'],
             $built['uid'],
             $putResult['href'],
-            $putResult['etag']
+            $etag,
+            $built['ics']
         );
 
         return $updated;
     }
 
     /**
-     * Deletes an event on a writable CalDAV upstream.
+     * Deletes an event on a writable CalDAV upstream (write-through to upstream + local cache).
      *
      * @param array<string, mixed> $upstream
      */
@@ -362,54 +338,43 @@ final class CalendarBridgeService
             throw new RuntimeException('READ_ONLY_UPSTREAM');
         }
 
-        $map = $this->findEventMap((int) $upstream['id'], $eventId);
-        if ($map === null) {
+        $upstreamId = (int) $upstream['id'];
+        $cached = $this->syncService->findCachedEvent($upstreamId, $eventId);
+        if ($cached === null) {
             return;
         }
 
+        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
         $password = $this->decryptUpstreamPassword($upstream);
-        $this->calDavClient->deleteEvent(
-            (string) $map['caldav_href'],
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password
-        );
-
-        $this->db->delete('event_map', ['id' => (int) $map['id']]);
+        $this->calDavClient->deleteEvent((string) $cached['caldav_href'], $username, $password);
+        $this->syncService->deleteCachedCalDavEvent($upstreamId, (string) $cached['resource_id'], (string) $cached['ical_uid']);
     }
 
     /**
-     * Computes a CalDAV cs:getctag token for an upstream calendar collection.
+     * Computes a CalDAV cs:getctag token from local upstream_sync_state (read-through, zero live upstream calls).
      *
      * @param array<string, mixed> $upstream
      */
     public function computeCollectionCtag(array $upstream): string
     {
         $upstreamId = (int) $upstream['id'];
-        $type = (string) ($upstream['type'] ?? 'ics');
+        $state = $this->syncService->getSyncState($upstreamId);
 
-        if ($type === 'caldav') {
+        if ($state === null || ($state['last_status'] ?? 'pending') === 'pending') {
+            // Warm cache once on initial access; fall back cleanly if upstream is temporarily unavailable
             try {
-                $password = $this->decryptUpstreamPassword($upstream);
-                $remoteCtag = $this->calDavClient->propfindCollectionCtag(
-                    (string) $upstream['url'],
-                    isset($upstream['username']) ? (string) $upstream['username'] : null,
-                    $password
-                );
-                if ($remoteCtag !== null && $remoteCtag !== '') {
-                    return trim($remoteCtag, "\" \t\r\n");
-                }
+                $this->syncService->syncUpstream($upstream, true);
+                $state = $this->syncService->getSyncState($upstreamId);
             } catch (\Throwable) {
-                // Fall back to local timestamp-based ctag
+                $state = null;
             }
-
-            $ts = strtotime((string) ($upstream['updated_at'] ?? ''));
-            return (string) ($ts !== false && $ts > 0 ? $ts : time());
         }
 
-        // ICS upstream: reflect cached feed content hash + timestamp
-        $cache = $this->icsSyncService->getCache($upstreamId);
-        if (is_array($cache) && !empty($cache['content_hash'])) {
-            return (string) sprintf('%u', crc32((string) $cache['content_hash'] . '|' . (string) ($upstream['updated_at'] ?? '')));
+        if (is_array($state) && !empty($state['content_hash'])) {
+            return (string) sprintf(
+                '%u',
+                crc32((string) $state['content_hash'] . '|' . (string) ($upstream['updated_at'] ?? ''))
+            );
         }
 
         $ts = strtotime((string) ($upstream['updated_at'] ?? ''));
@@ -417,7 +382,7 @@ final class CalendarBridgeService
     }
 
     /**
-     * Fetches CalDAV event resources (resource_id, uid, etag, optional raw ics) for a calendar collection.
+     * Fetches CalDAV event resources from local cache (both CalDAV and ICS).
      *
      * @param array<string, mixed> $upstream
      * @return array<int, array{resource_id: string, uid: string, etag: string, ics: string}>
@@ -431,7 +396,7 @@ final class CalendarBridgeService
         $type = (string) ($upstream['type'] ?? 'ics');
 
         if ($type === 'ics') {
-            $rawIcs = $this->icsSyncService->getOrFetchRawIcs($upstream);
+            $rawIcs = $this->syncService->getOrFetchRawIcs($upstream);
             $split = $this->icsConverter->splitIcsByUid($rawIcs, $timeMin, $timeMax);
             if (!$includeCalendarData) {
                 foreach ($split as &$item) {
@@ -442,37 +407,18 @@ final class CalendarBridgeService
             return $split;
         }
 
-        $password = $this->decryptUpstreamPassword($upstream);
-        $rawItems = $this->calDavClient->reportCalendarEvents(
-            (string) $upstream['url'],
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password,
-            $timeMin,
-            $timeMax,
-            $includeCalendarData
-        );
-
+        $cachedRows = $this->syncService->getOrFetchCalDavEvents($upstream);
         $resources = [];
-        $upstreamId = (int) $upstream['id'];
-        foreach ($rawItems as $item) {
-            $href = (string) ($item['href'] ?? '');
-            $etag = $this->normalizeQuotedEtag((string) ($item['etag'] ?? ''), $href . '|' . ($item['ics'] ?? ''));
-            $ics = (string) ($item['ics'] ?? '');
-
-            $hrefStem = $this->extractResourceStemFromHref($href);
-            $uid = $ics !== ''
-                ? $this->icsConverter->extractPrimaryUid($ics, $hrefStem)
-                : $hrefStem;
-            $resourceId = IcsConverter::safeResourceId($hrefStem !== '' ? $hrefStem : $uid);
-
-            if ($href !== '') {
-                $this->upsertEventMap($upstreamId, $resourceId, $uid, $href, $etag);
+        foreach ($cachedRows as $row) {
+            if (!$this->cachedRowMatchesWindow($row, $timeMin, $timeMax)) {
+                continue;
             }
 
+            $ics = (string) ($row['raw_ics'] ?? '');
             $resources[] = [
-                'resource_id' => $resourceId,
-                'uid' => $uid,
-                'etag' => $etag,
+                'resource_id' => (string) $row['resource_id'],
+                'uid' => (string) $row['ical_uid'],
+                'etag' => $this->normalizeQuotedEtag((string) ($row['etag'] ?? ''), $ics),
                 'ics' => $includeCalendarData ? $ics : '',
             ];
         }
@@ -481,7 +427,7 @@ final class CalendarBridgeService
     }
 
     /**
-     * Fetches specific CalDAV resources by requested resource IDs (for REPORT calendar-multiget).
+     * Fetches specific CalDAV resources by requested resource IDs directly from local cache.
      *
      * @param array<string, mixed> $upstream
      * @param array<int, string>   $resourceIds
@@ -493,90 +439,17 @@ final class CalendarBridgeService
             return [];
         }
 
-        $type = (string) ($upstream['type'] ?? 'ics');
-        if ($type === 'ics') {
-            $all = $this->fetchCalDavResources($upstream, null, null, true);
-            $byKey = [];
-            foreach ($all as $res) {
-                $byKey[$res['resource_id']] = $res;
-                $byKey[$res['uid']] = $res;
-            }
-
-            $matched = [];
-            foreach ($resourceIds as $reqId) {
-                if (isset($byKey[$reqId])) {
-                    $matched[$reqId] = $byKey[$reqId];
-                }
-            }
-            return $matched;
-        }
-
-        $upstreamId = (int) $upstream['id'];
-        $password = $this->decryptUpstreamPassword($upstream);
-        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
-        $collectionUrl = (string) $upstream['url'];
-
-        $hrefToReqIds = [];
-        $upstreamHrefs = [];
-        foreach ($resourceIds as $reqId) {
-            $map = $this->findEventMapByResourceOrUid($upstreamId, $reqId);
-            $href = ($map !== null && !empty($map['caldav_href']))
-                ? (string) $map['caldav_href']
-                : (rtrim($collectionUrl, '/') . '/' . rawurlencode($reqId) . '.ics');
-            $upstreamHrefs[$href] = $href;
-            $hrefToReqIds[$this->normalizePathKey($href)][] = $reqId;
-        }
-
-        $fetched = [];
-        try {
-            $fetched = $this->calDavClient->multigetCalendarEvents(
-                $collectionUrl,
-                array_values($upstreamHrefs),
-                $username,
-                $password
-            );
-        } catch (\Throwable) {
-            // Some minimal CalDAV servers reject multiget; fall back to full report
-            $fetched = $this->calDavClient->reportCalendarEvents(
-                $collectionUrl,
-                $username,
-                $password,
-                null,
-                null,
-                true
-            );
+        $all = $this->fetchCalDavResources($upstream, null, null, true);
+        $byKey = [];
+        foreach ($all as $res) {
+            $byKey[$res['resource_id']] = $res;
+            $byKey[$res['uid']] = $res;
         }
 
         $matched = [];
-        foreach ($fetched as $item) {
-            $href = (string) ($item['href'] ?? '');
-            $ics = (string) ($item['ics'] ?? '');
-            if ($ics === '') {
-                continue;
-            }
-            $etag = $this->normalizeQuotedEtag((string) ($item['etag'] ?? ''), $ics);
-            $hrefStem = $this->extractResourceStemFromHref($href);
-            $uid = $this->icsConverter->extractPrimaryUid($ics, $hrefStem);
-            $resourceId = IcsConverter::safeResourceId($hrefStem !== '' ? $hrefStem : $uid);
-
-            $record = [
-                'resource_id' => $resourceId,
-                'uid' => $uid,
-                'etag' => $etag,
-                'ics' => $ics,
-            ];
-
-            $pathKey = $this->normalizePathKey($href);
-            if (isset($hrefToReqIds[$pathKey])) {
-                foreach ($hrefToReqIds[$pathKey] as $reqId) {
-                    $matched[$reqId] = $record;
-                }
-            }
-            if (in_array($resourceId, $resourceIds, true)) {
-                $matched[$resourceId] = $record;
-            }
-            if (in_array($uid, $resourceIds, true)) {
-                $matched[$uid] = $record;
+        foreach ($resourceIds as $reqId) {
+            if (isset($byKey[$reqId])) {
+                $matched[$reqId] = $byKey[$reqId];
             }
         }
 
@@ -584,49 +457,20 @@ final class CalendarBridgeService
     }
 
     /**
-     * Fetches a single CalDAV resource by resource ID (for HTTP GET /caldav/v2/.../events/{file}).
+     * Fetches a single CalDAV resource by resource ID from local cache.
      *
      * @param array<string, mixed> $upstream
      * @return array{resource_id: string, uid: string, etag: string, ics: string}|null
      */
     public function getSingleCalDavResource(array $upstream, string $resourceId): ?array
     {
-        $type = (string) ($upstream['type'] ?? 'ics');
-        if ($type === 'ics') {
-            $found = $this->multigetCalDavResources($upstream, [$resourceId]);
-            return $found[$resourceId] ?? null;
-        }
-
-        $upstreamId = (int) $upstream['id'];
-        $map = $this->findEventMapByResourceOrUid($upstreamId, $resourceId);
-        $resourceUrl = ($map !== null && !empty($map['caldav_href']))
-            ? (string) $map['caldav_href']
-            : (rtrim((string) $upstream['url'], '/') . '/' . rawurlencode($resourceId) . '.ics');
-
-        $password = $this->decryptUpstreamPassword($upstream);
-        $item = $this->calDavClient->getEvent(
-            $resourceUrl,
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password
-        );
-
-        if ($item === null || trim($item['ics']) === '') {
-            return null;
-        }
-
-        $uid = $this->icsConverter->extractPrimaryUid($item['ics'], $resourceId);
-        $etag = $this->normalizeQuotedEtag($item['etag'], $item['ics']);
-
-        return [
-            'resource_id' => $resourceId,
-            'uid' => $uid,
-            'etag' => $etag,
-            'ics' => $item['ics'],
-        ];
+        $found = $this->multigetCalDavResources($upstream, [$resourceId]);
+        return $found[$resourceId] ?? null;
     }
 
     /**
-     * Creates or updates a raw iCalendar (.ics) event resource on a writable CalDAV upstream.
+     * Creates or updates a raw iCalendar (.ics) event resource on a writable CalDAV upstream
+     * (immediate write-through to upstream + instant local cache update).
      *
      * @param array<string, mixed> $upstream
      * @return array{created: bool, etag: string, uid: string, resource_id: string}
@@ -642,26 +486,30 @@ final class CalendarBridgeService
         }
 
         $upstreamId = (int) $upstream['id'];
-        $uid = $this->icsConverter->extractPrimaryUid($rawIcs, $resourceId);
-        $map = $this->findEventMapByResourceOrUid($upstreamId, $resourceId, $uid);
-        $existed = $map !== null;
-
-        $resourceUrl = ($map !== null && !empty($map['caldav_href']))
-            ? (string) $map['caldav_href']
-            : (rtrim((string) $upstream['url'], '/') . '/' . rawurlencode($resourceId) . '.ics');
-
+        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
         $password = $this->decryptUpstreamPassword($upstream);
-        $putResult = $this->calDavClient->putEvent(
-            $resourceUrl,
-            $rawIcs,
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password,
-            $ifMatch
-        );
+        $collectionUrl = $this->resolveWritableCollectionUrl($upstream, $username, $password);
 
+        $uid = $this->icsConverter->extractPrimaryUid($rawIcs, $resourceId);
+        $cached = $this->syncService->findCachedEvent($upstreamId, $resourceId, $uid);
+        $existed = $cached !== null;
+
+        $resourceUrl = ($cached !== null && !empty($cached['caldav_href']))
+            ? (string) $cached['caldav_href']
+            : (rtrim($collectionUrl, '/') . '/' . rawurlencode($resourceId) . '.ics');
+
+        $putResult = $this->calDavClient->putEvent($resourceUrl, $rawIcs, $username, $password, $ifMatch);
         $etag = $this->normalizeQuotedEtag($putResult['etag'], $rawIcs);
-        $this->upsertEventMap($upstreamId, $resourceId, $uid, $putResult['href'], $etag);
-        $this->touchUpstreamUpdatedAt($upstreamId);
+
+        $this->syncService->upsertCachedCalDavEvent(
+            $upstreamId,
+            $resourceId,
+            IcsConverter::encodeEventId($uid),
+            $uid,
+            $putResult['href'],
+            $etag,
+            $rawIcs
+        );
 
         return [
             'created' => !$existed || ($putResult['status'] ?? 200) === 201,
@@ -672,7 +520,8 @@ final class CalendarBridgeService
     }
 
     /**
-     * Deletes a CalDAV event resource on a writable CalDAV upstream.
+     * Deletes a CalDAV event resource on a writable CalDAV upstream
+     * (immediate write-through to upstream + instant local cache removal).
      *
      * @param array<string, mixed> $upstream
      */
@@ -683,27 +532,80 @@ final class CalendarBridgeService
         }
 
         $upstreamId = (int) $upstream['id'];
-        $map = $this->findEventMapByResourceOrUid($upstreamId, $resourceId);
-        $resourceUrl = ($map !== null && !empty($map['caldav_href']))
-            ? (string) $map['caldav_href']
-            : (rtrim((string) $upstream['url'], '/') . '/' . rawurlencode($resourceId) . '.ics');
-
+        $username = isset($upstream['username']) ? (string) $upstream['username'] : null;
         $password = $this->decryptUpstreamPassword($upstream);
-        $this->calDavClient->deleteEvent(
-            $resourceUrl,
-            isset($upstream['username']) ? (string) $upstream['username'] : null,
-            $password
-        );
 
-        if ($map !== null) {
-            $this->db->delete('event_map', ['id' => (int) $map['id']]);
+        $cached = $this->syncService->findCachedEvent($upstreamId, $resourceId);
+        if ($cached !== null && !empty($cached['caldav_href'])) {
+            $resourceUrl = (string) $cached['caldav_href'];
+        } else {
+            $collectionUrl = $this->resolveWritableCollectionUrl($upstream, $username, $password);
+            $resourceUrl = rtrim($collectionUrl, '/') . '/' . rawurlencode($resourceId) . '.ics';
         }
-        $this->touchUpstreamUpdatedAt($upstreamId);
+
+        $this->calDavClient->deleteEvent($resourceUrl, $username, $password);
+        $this->syncService->deleteCachedCalDavEvent(
+            $upstreamId,
+            $cached !== null ? (string) $cached['resource_id'] : $resourceId,
+            $cached !== null ? (string) $cached['ical_uid'] : $resourceId
+        );
     }
 
-    private function touchUpstreamUpdatedAt(int $upstreamId): void
+    /**
+     * Returns the CalDAV collection URL for writes, skipping extra discovery PROPFIND
+     * once the upstream has already been verified and synced cleanly.
+     *
+     * @param array<string, mixed> $upstream
+     */
+    private function resolveWritableCollectionUrl(array $upstream, ?string $username, ?string $password): string
     {
-        $this->db->update('upstreams', ['updated_at' => Database::nowUtc()], ['id' => $upstreamId]);
+        $state = $this->syncService->getSyncState((int) $upstream['id']);
+        if (
+            is_array($state)
+            && in_array((string) ($state['last_status'] ?? ''), ['ok', 'not_modified'], true)
+        ) {
+            return trim((string) ($upstream['url'] ?? ''));
+        }
+
+        return $this->syncService->ensureResolvedCalDavCollection($upstream, $username, $password)['url'];
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function cachedRowMatchesWindow(
+        array $row,
+        ?DateTimeImmutable $timeMin,
+        ?DateTimeImmutable $timeMax
+    ): bool {
+        if ($timeMin === null && $timeMax === null) {
+            return true;
+        }
+
+        $isRecurring = ((int) ($row['is_recurring'] ?? 0)) === 1;
+        if ($isRecurring) {
+            return $this->icsConverter->matchesRawIcsTimeWindow((string) ($row['raw_ics'] ?? ''), $timeMin, $timeMax);
+        }
+
+        $startRaw = is_string($row['dtstart_utc'] ?? null) ? $row['dtstart_utc'] : '';
+        $endRaw = is_string($row['dtend_utc'] ?? null) ? $row['dtend_utc'] : '';
+        if ($startRaw === '') {
+            return $this->icsConverter->matchesRawIcsTimeWindow((string) ($row['raw_ics'] ?? ''), $timeMin, $timeMax);
+        }
+
+        try {
+            $start = new DateTimeImmutable($startRaw);
+            $end = $endRaw !== '' ? new DateTimeImmutable($endRaw) : $start;
+            if ($timeMin !== null && $end < $timeMin) {
+                return false;
+            }
+            if ($timeMax !== null && $start > $timeMax) {
+                return false;
+            }
+            return true;
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     private function normalizeQuotedEtag(string $etag, string $fallbackSeed): string
@@ -721,24 +623,6 @@ final class CalendarBridgeService
         return '"' . trim($trimmed, '"') . '"';
     }
 
-    private function extractResourceStemFromHref(string $href): string
-    {
-        $path = parse_url($href, PHP_URL_PATH);
-        $base = basename(is_string($path) && $path !== '' ? $path : $href);
-        $decoded = rawurldecode($base);
-        if (str_ends_with(strtolower($decoded), '.ics')) {
-            $decoded = substr($decoded, 0, -4);
-        }
-        return trim($decoded);
-    }
-
-    private function normalizePathKey(string $href): string
-    {
-        $path = parse_url($href, PHP_URL_PATH);
-        $raw = is_string($path) && $path !== '' ? $path : $href;
-        return rtrim(rawurldecode($raw), '/');
-    }
-
     /**
      * @param array<string, mixed> $upstream
      */
@@ -749,81 +633,5 @@ final class CalendarBridgeService
             return null;
         }
         return $this->crypto->decrypt($enc);
-    }
-
-    /**
-     * @return array<string, mixed>|null
-     */
-    private function findEventMap(int $upstreamId, string $eventId): ?array
-    {
-        $row = $this->db->createQueryBuilder()
-            ->select('*')
-            ->from('event_map')
-            ->where('upstream_id = :uid')
-            ->andWhere('google_event_id = :eid')
-            ->setParameter('uid', $upstreamId)
-            ->setParameter('eid', $eventId)
-            ->setMaxResults(1)
-            ->executeQuery()
-            ->fetchAssociative();
-
-        return is_array($row) ? $row : null;
-    }
-
-    /**
-     * @return array<string, mixed>|null
-     */
-    private function findEventMapByResourceOrUid(int $upstreamId, string $resourceId, ?string $uid = null): ?array
-    {
-        $byRes = $this->findEventMap($upstreamId, $resourceId);
-        if ($byRes !== null) {
-            return $byRes;
-        }
-
-        $lookupUid = $uid ?? $resourceId;
-        $row = $this->db->createQueryBuilder()
-            ->select('*')
-            ->from('event_map')
-            ->where('upstream_id = :uid')
-            ->andWhere('ical_uid = :ical_uid')
-            ->setParameter('uid', $upstreamId)
-            ->setParameter('ical_uid', $lookupUid)
-            ->setMaxResults(1)
-            ->executeQuery()
-            ->fetchAssociative();
-
-        return is_array($row) ? $row : null;
-    }
-
-    private function upsertEventMap(
-        int $upstreamId,
-        string $googleEventId,
-        string $icalUid,
-        string $href,
-        string $etag
-    ): void {
-        $existing = $this->findEventMap($upstreamId, $googleEventId);
-        $now = Database::nowUtc();
-
-        if ($existing !== null) {
-            $this->db->update('event_map', [
-                'ical_uid' => $icalUid,
-                'caldav_href' => $href,
-                'etag' => $etag,
-                'updated_at' => $now,
-            ], [
-                'id' => (int) $existing['id'],
-            ]);
-            return;
-        }
-
-        $this->db->insert('event_map', [
-            'upstream_id' => $upstreamId,
-            'google_event_id' => $googleEventId,
-            'ical_uid' => $icalUid,
-            'caldav_href' => $href,
-            'etag' => $etag,
-            'updated_at' => $now,
-        ]);
     }
 }
