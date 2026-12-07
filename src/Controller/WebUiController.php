@@ -8,10 +8,12 @@ use PDO;
 use PsvCal\Database;
 use PsvCal\Http\Request;
 use PsvCal\Http\Response;
+use PsvCal\Service\IcsSyncService;
 use PsvCal\Support\Crypto;
 
 /**
- * Phone/Desktop management WebUI for configuring CalDAV/ICS upstreams and confirming QR pairing.
+ * Phone/Desktop management WebUI (Bootstrap 5 CSS & JS) for configuring CalDAV/ICS upstreams
+ * and confirming PS Vita QR pairing.
  */
 final class WebUiController
 {
@@ -28,22 +30,26 @@ final class WebUiController
 
     public function __construct(
         private PDO $pdo,
-        private Crypto $crypto
+        private Crypto $crypto,
+        private IcsSyncService $icsSyncService
     ) {
     }
 
     public function dashboard(Request $request): Response
     {
         $user = $this->currentUser();
+        $flashHtml = $this->consumeFlashHtml();
+
         if ($user === null) {
-            return Response::html($this->renderLayout(
-                'PSVCal Bridge',
-                '<div class="card">'
-                . '<h1>PSVCal</h1>'
-                . '<p>为 PS Vita 原生日历提供 CalDAV（双向同步）与 ICS/Webcal（只读订阅）桥接服务。</p>'
-                . '<p><a class="btn" href="/auth/github">使用 GitHub 登录 / Sign in with GitHub</a></p>'
-                . '</div>'
-            ));
+            $body = $flashHtml
+                . '<div class="row justify-content-center"><div class="col-md-8 col-lg-6">'
+                . '<div class="card shadow-sm"><div class="card-body p-4 text-center">'
+                . '<h1 class="h3 mb-3">PSVCal 控制台</h1>'
+                . '<p class="text-body-secondary mb-4">为 PS Vita 原生日历提供 CalDAV（双向读写）与外部 ICS / Webcal（只读定时订阅）协议桥接。</p>'
+                . '<a class="btn btn-primary btn-lg" href="/auth/github">使用 GitHub 登录 / Sign in with GitHub</a>'
+                . '</div></div></div></div>';
+
+            return Response::html($this->renderLayout('PSVCal', $body, null));
         }
 
         $userId = (int) $user['id'];
@@ -51,95 +57,178 @@ final class WebUiController
         $tokens = $this->fetchActiveTokens($userId);
         $csrf = $this->csrfToken();
 
+        $icsIds = [];
+        foreach ($upstreams as $up) {
+            if (($up['type'] ?? '') === 'ics') {
+                $icsIds[] = (int) $up['id'];
+            }
+        }
+        $icsMetaMap = $this->icsSyncService->getCacheMetaMap($icsIds);
+
         $rowsHtml = '';
         if ($upstreams === []) {
-            $rowsHtml = '<p class="muted">尚未配置任何上游日历。添加 CalDAV 或 ICS/Webcal 后，在 PS Vita 上刷新同步即可自动出现。</p>';
+            $rowsHtml = '<div class="text-body-secondary py-2">尚未配置任何上游日历。添加 CalDAV 或 ICS 订阅后，在 PS Vita 上刷新同步即可自动生效。</div>';
         } else {
+            $rowsHtml = '<div class="list-group list-group-flush">';
             foreach ($upstreams as $up) {
                 $id = (int) $up['id'];
                 $isCalDav = $up['type'] === 'caldav';
                 $isDefault = (int) $up['is_default'] === 1;
+
                 $badge = $isCalDav
-                    ? ($isDefault ? '<span class="badge primary">CalDAV · 默认写入</span>' : '<span class="badge">CalDAV · 可读写</span>')
-                    : '<span class="badge ro">ICS · 只读</span>';
+                    ? ($isDefault
+                        ? '<span class="badge text-bg-primary">CalDAV · 默认写入</span>'
+                        : '<span class="badge text-bg-secondary">CalDAV · 可读写</span>')
+                    : '<span class="badge text-bg-info">ICS · 只读订阅</span>';
 
-                $defaultBtn = ($isCalDav && !$isDefault)
-                    ? '<form method="POST" action="/upstreams/' . $id . '/default" style="display:inline">'
+                $syncInfoHtml = '';
+                $extraActionBtn = '';
+                if ($isCalDav && !$isDefault) {
+                    $extraActionBtn = '<form method="POST" action="/upstreams/' . $id . '/default" class="d-inline">'
                         . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-                        . '<button class="btn-sm" type="submit">设为默认写入</button></form> '
-                    : '';
+                        . '<button class="btn btn-outline-primary btn-sm" type="submit">设为默认写入</button></form> ';
+                } elseif (!$isCalDav) {
+                    $meta = $icsMetaMap[$id] ?? null;
+                    if ($meta === null) {
+                        $syncInfoHtml = '<div class="small text-body-secondary mt-1">缓存状态：<span class="badge text-bg-light border">等待首次拉取</span></div>';
+                    } else {
+                        $st = (string) ($meta['last_status'] ?? 'pending');
+                        $cnt = (int) ($meta['event_count'] ?? 0);
+                        $fetched = (string) ($meta['last_fetched_at'] ?? '');
+                        if ($st === 'error') {
+                            $syncInfoHtml = '<div class="small text-danger mt-1">上次拉取失败（保留旧缓存 ' . $cnt . ' 条）：'
+                                . $this->e((string) ($meta['last_error'] ?? '')) . '</div>';
+                        } else {
+                            $syncInfoHtml = '<div class="small text-success mt-1">已缓存 ' . $cnt . ' 条事件'
+                                . ($fetched !== '' ? ' · 更新于 ' . $this->e($fetched) : '') . '</div>';
+                        }
+                    }
 
-                $rowsHtml .= '<div class="item">'
-                    . '<div class="item-head">'
-                    . '<span class="dot" style="background:' . $this->e((string) $up['background_color']) . '"></span>'
+                    $extraActionBtn = '<form method="POST" action="/upstreams/' . $id . '/sync" class="d-inline">'
+                        . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
+                        . '<button class="btn btn-outline-secondary btn-sm" type="submit">立即拉取</button></form> ';
+                }
+
+                $rowsHtml .= '<div class="list-group-item px-0">'
+                    . '<div class="d-flex flex-wrap justify-content-between align-items-start gap-2">'
+                    . '<div>'
+                    . '<div class="d-flex align-items-center gap-2">'
+                    . '<span class="rounded-circle d-inline-block" style="width:12px;height:12px;background:' . $this->e((string) $up['background_color']) . '"></span>'
                     . '<strong>' . $this->e((string) $up['name']) . '</strong> ' . $badge
                     . '</div>'
-                    . '<div class="muted small">' . $this->e((string) $up['url']) . '</div>'
-                    . '<div class="actions">'
-                    . $defaultBtn
-                    . '<form method="POST" action="/upstreams/' . $id . '/delete" style="display:inline">'
+                    . '<div class="small text-body-secondary text-break mt-1">' . $this->e((string) $up['url']) . '</div>'
+                    . $syncInfoHtml
+                    . '</div>'
+                    . '<div class="d-flex gap-1">'
+                    . $extraActionBtn
+                    . '<form method="POST" action="/upstreams/' . $id . '/delete" class="d-inline" onsubmit="return confirm(\'确定删除此上游日历？\');">'
                     . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-                    . '<button class="btn-sm danger" type="submit">删除</button></form>'
-                    . '</div></div>';
+                    . '<button class="btn btn-outline-danger btn-sm" type="submit">删除</button></form>'
+                    . '</div>'
+                    . '</div>'
+                    . '</div>';
             }
+            $rowsHtml .= '</div>';
         }
 
         $tokensHtml = '';
         if ($tokens === []) {
-            $tokensHtml = '<p class="muted">暂无已配对的 PS Vita 设备。在 PSV 日历登录 Google 后扫描二维码即可配对。</p>';
+            $tokensHtml = '<div class="text-body-secondary">暂无已配对的 PS Vita 设备。在 PSV 日历登录 Google 后扫描二维码即可完成配对。</div>';
         } else {
+            $tokensHtml = '<div class="list-group list-group-flush">';
             foreach ($tokens as $tok) {
                 $tid = (int) $tok['id'];
-                $tokensHtml .= '<div class="item">'
-                    . '<div><strong>Device #' . $tid . '</strong> <span class="muted small">创建于 ' . $this->e((string) $tok['created_at']) . '</span></div>'
-                    . '<div class="actions">'
-                    . '<form method="POST" action="/tokens/' . $tid . '/revoke" style="display:inline">'
+                $tokensHtml .= '<div class="list-group-item px-0 d-flex justify-content-between align-items-center">'
+                    . '<div><strong>PS Vita #' . $tid . '</strong>'
+                    . '<div class="small text-body-secondary">配对于 ' . $this->e((string) $tok['created_at']) . '</div></div>'
+                    . '<form method="POST" action="/tokens/' . $tid . '/revoke" class="d-inline">'
                     . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-                    . '<button class="btn-sm danger" type="submit">吊销此设备</button></form>'
-                    . '</div></div>';
+                    . '<button class="btn btn-outline-danger btn-sm" type="submit">吊销设备</button></form>'
+                    . '</div>';
             }
+            $tokensHtml .= '</div>';
         }
 
         $colorOptions = '';
         foreach (self::COLOR_PRESETS as $cid => $hex) {
-            $colorOptions .= '<option value="' . $this->e($cid) . '">Color #' . $this->e($cid) . ' (' . $this->e($hex) . ')</option>';
+            $cidStr = (string) $cid;
+            $colorOptions .= '<option value="' . $this->e($cidStr) . '">Color #' . $this->e($cidStr) . ' (' . $this->e($hex) . ')</option>';
         }
 
-        $body = '<div class="card">'
-            . '<div class="topbar"><div>已登录：<strong>' . $this->e((string) $user['github_login']) . '</strong></div>'
-            . '<form method="POST" action="/auth/logout"><button class="btn-sm" type="submit">退出登录</button></form></div>'
-            . '<h2>我的日历上游</h2>'
-            . $rowsHtml
+        $body = $flashHtml
+            . '<div class="row g-4">'
+            . '<div class="col-lg-7">'
+            . '<div class="card shadow-sm mb-4">'
+            . '<div class="card-header bg-white fw-semibold">我的日历上游</div>'
+            . '<div class="card-body">' . $rowsHtml . '</div>'
             . '</div>'
-            . '<div class="card">'
-            . '<h2>添加新上游日历</h2>'
-            . '<form method="POST" action="/upstreams">'
+            . '<div class="card shadow-sm">'
+            . '<div class="card-header bg-white fw-semibold">已配对的 PS Vita 设备</div>'
+            . '<div class="card-body">' . $tokensHtml . '</div>'
+            . '</div>'
+            . '</div>'
+            . '<div class="col-lg-5">'
+            . '<div class="card shadow-sm">'
+            . '<div class="card-header bg-white fw-semibold">添加新上游日历</div>'
+            . '<div class="card-body">'
+            . '<form method="POST" action="/upstreams" id="upstream-form">'
             . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-            . '<label>类型</label>'
-            . '<select name="type"><option value="caldav">CalDAV（读写）</option><option value="ics">ICS / Webcal（只读）</option></select>'
-            . '<label>显示名称</label>'
-            . '<input type="text" name="name" required placeholder="例如：Nextcloud 个人日历 / 节假日订阅">'
-            . '<label>日历集合 URL（CalDAV）或订阅地址（ICS/Webcal）</label>'
-            . '<input type="url" name="url" required placeholder="https://dav.example.com/calendars/user/personal/">'
-            . '<label>CalDAV 用户名（ICS 留空）</label>'
-            . '<input type="text" name="username" placeholder="可选">'
-            . '<label>CalDAV 密码 / 应用专用密码（AES-256-GCM 加密存储，ICS 留空）</label>'
-            . '<input type="password" name="password" placeholder="可选">'
-            . '<label>日历颜色</label>'
-            . '<select name="color_id">' . $colorOptions . '</select>'
-            . '<label><input type="checkbox" name="is_default" value="1"> 设为默认写入日历（仅 CalDAV 生效）</label>'
-            . '<p><button class="btn" type="submit">保存上游</button></p>'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-type">上游类型</label>'
+            . '<select class="form-select" id="up-type" name="type">'
+            . '<option value="caldav">CalDAV（读写）</option>'
+            . '<option value="ics">ICS / Webcal（只读定时订阅）</option>'
+            . '</select>'
+            . '</div>'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-name">日历名称</label>'
+            . '<input class="form-control" id="up-name" type="text" name="name" required placeholder="例如：个人日历 / 节假日订阅">'
+            . '</div>'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-url">日历地址 (URL)</label>'
+            . '<input class="form-control" id="up-url" type="url" name="url" required placeholder="https://example.com/calendar.ics">'
+            . '<div class="form-text">支持 https://、http:// 或 webcal:// 链接。</div>'
+            . '</div>'
+            . '<div id="caldav-only-fields">'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-user">CalDAV 用户名</label>'
+            . '<input class="form-control" id="up-user" type="text" name="username" placeholder="可选">'
+            . '</div>'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-pass">CalDAV 密码 / 应用专用密码</label>'
+            . '<input class="form-control" id="up-pass" type="password" name="password" placeholder="经 AES-256-GCM 加密存储">'
+            . '</div>'
+            . '<div class="form-check mb-3">'
+            . '<input class="form-check-input" id="up-default" type="checkbox" name="is_default" value="1">'
+            . '<label class="form-check-label" for="up-default">设为默认写入日历</label>'
+            . '</div>'
+            . '</div>'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="up-color">显示颜色</label>'
+            . '<select class="form-select" id="up-color" name="color_id">' . $colorOptions . '</select>'
+            . '</div>'
+            . '<button class="btn btn-primary w-100" type="submit">保存上游日历</button>'
             . '</form>'
             . '</div>'
-            . '<div class="card">'
-            . '<h2>已配对设备</h2>'
-            . $tokensHtml
-            . '</div>';
+            . '</div>'
+            . '</div>'
+            . '</div>'
+            . '<script>'
+            . 'document.addEventListener("DOMContentLoaded", function () {'
+            . '  var sel = document.getElementById("up-type");'
+            . '  var box = document.getElementById("caldav-only-fields");'
+            . '  function toggle() { box.style.display = sel.value === "caldav" ? "block" : "none"; }'
+            . '  sel.addEventListener("change", toggle);'
+            . '  toggle();'
+            . '});'
+            . '</script>';
 
-        return Response::html($this->renderLayout('PSVCal 控制台', $body));
+        return Response::html($this->renderLayout('PSVCal 控制台', $body, $user));
     }
 
     /**
+     * Phone-side QR confirmation page. Marks pending session as "scanned" immediately on open.
+     *
      * @param array<string, string> $params
      */
     public function pairView(Request $request, array $params): Response
@@ -147,7 +236,29 @@ final class WebUiController
         $token = trim($params['token'] ?? '');
         $session = $this->findPairingSession($token);
         if ($session === null) {
-            return Response::html($this->renderLayout('配对失败', '<div class="card"><h1>配对码无效</h1><p>请重新在 PS Vita 上打开登录页面。</p></div>'), 404);
+            return Response::html($this->renderLayout(
+                '配对失败',
+                '<div class="alert alert-danger">配对码不存在或已失效，请在 PS Vita 上重新打开登录页面。</div>',
+                $this->currentUser()
+            ), 404);
+        }
+
+        if ($this->isExpired((string) $session['expires_at']) || $session['status'] === 'expired') {
+            $this->markPairingExpired((int) $session['id']);
+            return Response::html($this->renderLayout(
+                '配对已过期',
+                '<div class="alert alert-warning">该二维码已超时失效，请在 PS Vita 上刷新生成新的二维码。</div>',
+                $this->currentUser()
+            ), 410);
+        }
+
+        // Immediately transition pending -> scanned so PS Vita UI updates to "已扫码"
+        if ($session['status'] === 'pending') {
+            $upd = $this->pdo->prepare(
+                'UPDATE pairing_sessions SET status = "scanned", updated_at = :now WHERE id = :id AND status = "pending"'
+            );
+            $upd->execute([':now' => Database::nowUtc(), ':id' => (int) $session['id']]);
+            $session['status'] = 'scanned';
         }
 
         $user = $this->currentUser();
@@ -156,19 +267,36 @@ final class WebUiController
             return Response::redirect($loginUrl);
         }
 
+        if ($session['status'] === 'approved' || $session['status'] === 'consumed') {
+            return Response::html($this->renderLayout(
+                '已完成授权',
+                '<div class="card shadow-sm"><div class="card-body text-center p-4">'
+                . '<span class="badge text-bg-success fs-6 mb-3">已授权</span>'
+                . '<h1 class="h4">此配对码已完成授权</h1>'
+                . '<p class="text-body-secondary">请返回 PS Vita 屏幕查看同步状态。</p>'
+                . '<a class="btn btn-primary" href="/">前往控制台</a>'
+                . '</div></div>',
+                $user
+            ));
+        }
+
         $csrf = $this->csrfToken();
-        $body = '<div class="card">'
-            . '<h1>确认配对 PS Vita</h1>'
-            . '<p>当前账号：<strong>' . $this->e((string) $user['github_login']) . '</strong></p>'
-            . '<p>配对确认码：<strong class="code">' . $this->e((string) $session['user_code']) . '</strong></p>'
-            . '<p class="muted small">确认后，PS Vita 页面将在 3 秒内自动完成跳转并开始同步您在控制台配置的日历。</p>'
+        $body = '<div class="row justify-content-center"><div class="col-md-8 col-lg-6">'
+            . '<div class="card shadow-sm">'
+            . '<div class="card-header bg-white fw-semibold">确认配对 PS Vita</div>'
+            . '<div class="card-body p-4 text-center">'
+            . '<span class="badge text-bg-warning mb-3">已扫码 · 等待确认</span>'
+            . '<p class="mb-2">当前登录账号：<strong>' . $this->e((string) $user['github_login']) . '</strong></p>'
+            . '<p class="text-body-secondary small mb-1">请核对 PS Vita 屏幕上的确认码</p>'
+            . '<div class="display-6 font-monospace fw-bold text-primary mb-3">' . $this->e((string) $session['user_code']) . '</div>'
+            . '<p class="text-body-secondary small mb-4">确认后，PS Vita 授权页将自动切换为「已授权」并完成回调。</p>'
             . '<form method="POST" action="/pair/' . $this->e(rawurlencode($token)) . '/confirm">'
             . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
-            . '<button class="btn" type="submit">确认绑定到我的账号</button>'
+            . '<button class="btn btn-primary btn-lg w-100" type="submit">确认授权并绑定 PS Vita</button>'
             . '</form>'
-            . '</div>';
+            . '</div></div></div></div>';
 
-        return Response::html($this->renderLayout('确认配对 PS Vita', $body));
+        return Response::html($this->renderLayout('确认配对 PS Vita', $body, $user));
     }
 
     /**
@@ -186,8 +314,16 @@ final class WebUiController
 
         $token = trim($params['token'] ?? '');
         $session = $this->findPairingSession($token);
-        if ($session === null || $session['status'] !== 'pending') {
-            return Response::html($this->renderLayout('配对不可用', '<div class="card"><h1>配对码已失效或已使用</h1><p><a href="/">返回控制台</a></p></div>'), 400);
+        if (
+            $session === null
+            || !in_array($session['status'], ['pending', 'scanned'], true)
+            || $this->isExpired((string) $session['expires_at'])
+        ) {
+            return Response::html($this->renderLayout(
+                '配对不可用',
+                '<div class="alert alert-danger">配对码已失效或已被使用。<a href="/" class="alert-link">返回控制台</a></div>',
+                $user
+            ), 400);
         }
 
         $authCode = '4/psvcal_' . bin2hex(random_bytes(24));
@@ -205,11 +341,14 @@ final class WebUiController
 
         return Response::html($this->renderLayout(
             '配对已确认',
-            '<div class="card">'
-            . '<h1>配对成功！</h1>'
-            . '<p>请回到 PS Vita 屏幕，页面将在数秒内自动完成授权。</p>'
-            . '<p><a class="btn" href="/">前往上游管理控制台</a></p>'
-            . '</div>'
+            '<div class="row justify-content-center"><div class="col-md-8 col-lg-6">'
+            . '<div class="card shadow-sm"><div class="card-body p-4 text-center">'
+            . '<span class="badge text-bg-success fs-6 mb-3">已授权</span>'
+            . '<h1 class="h4 mb-2">配对成功！</h1>'
+            . '<p class="text-body-secondary mb-4">请回到 PS Vita 屏幕，页面将在数秒内自动完成授权并跳转。</p>'
+            . '<a class="btn btn-primary" href="/">前往上游管理控制台</a>'
+            . '</div></div></div></div>',
+            $user
         ));
     }
 
@@ -234,7 +373,8 @@ final class WebUiController
         $isDefault = ($type === 'caldav' && $request->post('is_default') === '1') ? 1 : 0;
 
         if ($name === '' || $url === '') {
-            return Response::html('Name and URL are required.', 400);
+            $this->flash('danger', '日历名称与 URL 不能为空。');
+            return Response::redirect('/');
         }
 
         $passwordEnc = null;
@@ -243,6 +383,7 @@ final class WebUiController
         }
 
         $now = Database::nowUtc();
+        $newId = 0;
         $this->pdo->beginTransaction();
         try {
             if ($isDefault === 1) {
@@ -268,10 +409,59 @@ final class WebUiController
                 ':def' => $isDefault,
                 ':now' => $now,
             ]);
+            $newId = (int) $this->pdo->lastInsertId();
             $this->pdo->commit();
         } catch (\Throwable $e) {
             $this->pdo->rollBack();
             throw $e;
+        }
+
+        if ($type === 'ics' && $newId > 0) {
+            $syncRes = $this->icsSyncService->syncUpstream([
+                'id' => $newId,
+                'name' => $name,
+                'url' => $url,
+            ], true);
+            if ($syncRes['status'] === 'error') {
+                $this->flash('warning', '已保存 ICS 订阅，但首次拉取失败（Cron 后续将重试）：' . ($syncRes['error'] ?? ''));
+            } else {
+                $this->flash('success', sprintf('已添加 ICS 订阅「%s」并缓存 %d 条事件。', $name, $syncRes['event_count']));
+            }
+        } else {
+            $this->flash('success', sprintf('已添加上游日历「%s」。', $name));
+        }
+
+        return Response::redirect('/');
+    }
+
+    /**
+     * Triggers an immediate ICS pull for a single upstream owned by the signed-in user.
+     *
+     * @param array<string, string> $params
+     */
+    public function syncUpstream(Request $request, array $params): Response
+    {
+        $user = $this->currentUser();
+        if ($user === null || !$this->verifyCsrf($request->post('csrf'))) {
+            return Response::redirect('/');
+        }
+
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM upstreams WHERE id = :id AND user_id = :uid AND type = "ics" LIMIT 1'
+        );
+        $stmt->execute([':id' => (int) ($params['id'] ?? 0), ':uid' => (int) $user['id']]);
+        $upstream = $stmt->fetch();
+
+        if (!is_array($upstream)) {
+            $this->flash('danger', '未找到对应的 ICS 订阅源。');
+            return Response::redirect('/');
+        }
+
+        $res = $this->icsSyncService->syncUpstream($upstream, true);
+        if ($res['status'] === 'error') {
+            $this->flash('danger', '拉取失败：' . ($res['error'] ?? '未知错误'));
+        } else {
+            $this->flash('success', sprintf('已同步「%s」：%d 条事件已更新至缓存。', $res['name'], $res['event_count']));
         }
 
         return Response::redirect('/');
@@ -287,8 +477,15 @@ final class WebUiController
             return Response::redirect('/');
         }
 
+        $id = (int) ($params['id'] ?? 0);
         $stmt = $this->pdo->prepare('DELETE FROM upstreams WHERE id = :id AND user_id = :uid');
-        $stmt->execute([':id' => (int) ($params['id'] ?? 0), ':uid' => (int) $user['id']]);
+        $stmt->execute([':id' => $id, ':uid' => (int) $user['id']]);
+        if ($stmt->rowCount() > 0) {
+            $this->pdo->prepare('DELETE FROM ics_cache WHERE upstream_id = :id')->execute([':id' => $id]);
+            $this->pdo->prepare('DELETE FROM event_map WHERE upstream_id = :id')->execute([':id' => $id]);
+            $this->flash('success', '已删除上游日历。');
+        }
+
         return Response::redirect('/');
     }
 
@@ -320,6 +517,7 @@ final class WebUiController
             throw $e;
         }
 
+        $this->flash('success', '已更新默认写入日历。');
         return Response::redirect('/');
     }
 
@@ -342,6 +540,7 @@ final class WebUiController
             ':uid' => (int) $user['id'],
         ]);
 
+        $this->flash('success', '已吊销该设备的访问凭据。');
         return Response::redirect('/');
     }
 
@@ -396,6 +595,18 @@ final class WebUiController
         return is_array($row) ? $row : null;
     }
 
+    private function markPairingExpired(int $id): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE pairing_sessions SET status = "expired", updated_at = :now WHERE id = :id');
+        $stmt->execute([':now' => Database::nowUtc(), ':id' => $id]);
+    }
+
+    private function isExpired(string $isoTime): bool
+    {
+        $ts = strtotime($isoTime);
+        return $ts !== false && $ts < time();
+    }
+
     private function csrfToken(): string
     {
         if (empty($_SESSION['csrf_token'])) {
@@ -410,31 +621,56 @@ final class WebUiController
         return $expected !== '' && hash_equals($expected, $provided);
     }
 
-    private function renderLayout(string $title, string $content): string
+    private function flash(string $type, string $message): void
     {
+        $_SESSION['flash'] = ['type' => $type, 'message' => $message];
+    }
+
+    private function consumeFlashHtml(): string
+    {
+        $flash = $_SESSION['flash'] ?? null;
+        unset($_SESSION['flash']);
+        if (!is_array($flash) || empty($flash['message'])) {
+            return '';
+        }
+        $type = in_array($flash['type'] ?? '', ['success', 'warning', 'danger', 'info'], true)
+            ? (string) $flash['type']
+            : 'info';
+        return '<div class="alert alert-' . $type . ' alert-dismissible fade show" role="alert">'
+            . $this->e((string) $flash['message'])
+            . '<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>'
+            . '</div>';
+    }
+
+    /**
+     * @param array<string, mixed>|null $user
+     */
+    private function renderLayout(string $title, string $content, ?array $user): string
+    {
+        $navRight = '';
+        if ($user !== null) {
+            $navRight = '<div class="d-flex align-items-center gap-3">'
+                . '<span class="navbar-text text-white-50 small">GitHub: <strong class="text-white">'
+                . $this->e((string) $user['github_login']) . '</strong></span>'
+                . '<form method="POST" action="/auth/logout" class="m-0">'
+                . '<button class="btn btn-outline-light btn-sm" type="submit">退出</button>'
+                . '</form></div>';
+        }
+
         return '<!doctype html><html lang="zh-CN"><head>'
-            . '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            . '<meta charset="utf-8">'
+            . '<meta name="viewport" content="width=device-width, initial-scale=1">'
             . '<title>' . $this->e($title) . '</title>'
-            . '<style>'
-            . 'body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px;}'
-            . '.wrap{max-width:680px;margin:0 auto;}'
-            . '.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:18px;margin-bottom:16px;}'
-            . '.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;}'
-            . 'h1,h2{margin:0 0 12px 0;font-size:20px;}'
-            . 'label{display:block;font-size:13px;color:#cbd5e1;margin:10px 0 4px 0;}'
-            . 'input[type=text],input[type=url],input[type=password],select{width:100%;box-sizing:border-box;padding:9px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;}'
-            . '.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;border:none;border-radius:6px;padding:10px 16px;font-size:14px;cursor:pointer;}'
-            . '.btn-sm{background:#334155;color:#f8fafc;border:none;border-radius:5px;padding:6px 10px;font-size:12px;cursor:pointer;}'
-            . '.btn-sm.danger{background:#b91c1c;}'
-            . '.item{border-top:1px solid #334155;padding:12px 0;}'
-            . '.item-head{display:flex;align-items:center;gap:8px;}'
-            . '.dot{width:12px;height:12px;border-radius:50%;display:inline-block;}'
-            . '.badge{font-size:11px;padding:2px 7px;border-radius:999px;background:#334155;color:#cbd5e1;}'
-            . '.badge.primary{background:#1d4ed8;color:#fff;}'
-            . '.badge.ro{background:#0f766e;color:#ccfbf1;}'
-            . '.muted{color:#94a3b8;}.small{font-size:12px;word-break:break-all;}'
-            . '.actions{margin-top:8px;}.code{font-size:20px;letter-spacing:2px;color:#38bdf8;}'
-            . '</style></head><body><div class="wrap">' . $content . '</div></body></html>';
+            . '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous">'
+            . '</head><body class="bg-light">'
+            . '<nav class="navbar navbar-dark bg-primary shadow-sm mb-4">'
+            . '<div class="container">'
+            . '<a class="navbar-brand fw-bold" href="/">PSVCal</a>'
+            . $navRight
+            . '</div></nav>'
+            . '<main class="container pb-5">' . $content . '</main>'
+            . '<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>'
+            . '</body></html>';
     }
 
     private function e(string $value): string

@@ -14,6 +14,7 @@ use PsvCal\Http\Router;
 use PsvCal\Service\CalDavClient;
 use PsvCal\Service\CalendarBridgeService;
 use PsvCal\Service\IcsConverter;
+use PsvCal\Service\IcsSyncService;
 use PsvCal\Support\Crypto;
 use PsvCal\Support\RequestCaptureLogger;
 
@@ -49,12 +50,13 @@ try {
 
     $calDavClient = new CalDavClient();
     $icsConverter = new IcsConverter();
-    $bridgeService = new CalendarBridgeService($pdo, $crypto, $calDavClient, $icsConverter);
+    $icsSyncService = new IcsSyncService($pdo, $calDavClient);
+    $bridgeService = new CalendarBridgeService($pdo, $crypto, $calDavClient, $icsConverter, $icsSyncService);
 
     $googleOAuth = new GoogleOAuthController($config, $pdo);
     $googleCalendar = new GoogleCalendarController($pdo, $bridgeService);
     $githubAuth = new GitHubAuthController($config, $pdo);
-    $webUi = new WebUiController($pdo, $crypto);
+    $webUi = new WebUiController($pdo, $crypto, $icsSyncService);
 
     $router = new Router();
 
@@ -73,6 +75,7 @@ try {
     $router->get('/pair/{token}', [$webUi, 'pairView']);
     $router->post('/pair/{token}/confirm', [$webUi, 'pairConfirm']);
     $router->post('/upstreams', [$webUi, 'createUpstream']);
+    $router->post('/upstreams/{id}/sync', [$webUi, 'syncUpstream']);
     $router->post('/upstreams/{id}/delete', [$webUi, 'deleteUpstream']);
     $router->post('/upstreams/{id}/default', [$webUi, 'setDefaultUpstream']);
     $router->post('/tokens/{id}/revoke', [$webUi, 'revokeToken']);
@@ -80,6 +83,7 @@ try {
     // --- Google OAuth 2.0 Emulation (PS Vita Browser + Calendar App) ---
     $router->get('/o/oauth2/auth', [$googleOAuth, 'authorize']);
     $router->get('/o/oauth2/v2/auth', [$googleOAuth, 'authorize']);
+    $router->get('/o/oauth2/status', [$googleOAuth, 'pairingStatus']);
     $router->get('/o/oauth2/qr', [$googleOAuth, 'qrImage']);
     $router->post('/o/oauth2/token', [$googleOAuth, 'token']);
     $router->post('/oauth2/v3/token', [$googleOAuth, 'token']);

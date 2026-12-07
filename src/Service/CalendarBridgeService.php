@@ -15,12 +15,16 @@ use RuntimeException;
  */
 final class CalendarBridgeService
 {
+    private IcsSyncService $icsSyncService;
+
     public function __construct(
         private PDO $pdo,
         private Crypto $crypto,
         private CalDavClient $calDavClient,
-        private IcsConverter $icsConverter
+        private IcsConverter $icsConverter,
+        ?IcsSyncService $icsSyncService = null
     ) {
+        $this->icsSyncService = $icsSyncService ?? new IcsSyncService($pdo, $calDavClient);
     }
 
     /**
@@ -115,7 +119,7 @@ final class CalendarBridgeService
         $type = (string) $upstream['type'];
 
         if ($type === 'ics') {
-            $icsData = $this->calDavClient->fetchIcsFeed((string) $upstream['url']);
+            $icsData = $this->icsSyncService->getOrFetchRawIcs($upstream);
             return $this->icsConverter->parseIcsToGoogleEvents(
                 $icsData,
                 $calendarId,

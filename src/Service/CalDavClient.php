@@ -30,24 +30,55 @@ final class CalDavClient
     }
 
     /**
-     * Fetches a read-only ICS / Webcal feed over HTTPS.
+     * Fetches a read-only ICS / Webcal feed over HTTPS with optional conditional headers.
+     *
+     * @return array{status: int, body: string, etag: ?string, last_modified: ?string}
      */
-    public function fetchIcsFeed(string $url): string
-    {
-        $normalized = preg_replace('#^webcal://#i', 'https://', trim($url)) ?? $url;
-        $normalized = preg_replace('#^webcals://#i', 'https://', $normalized) ?? $normalized;
+    public function fetchIcsFeedDetailed(
+        string $url,
+        ?string $ifNoneMatch = null,
+        ?string $ifModifiedSince = null
+    ): array {
+        $normalized = preg_replace('#^webcals?://#i', 'https://', trim($url)) ?? $url;
+
+        $headers = [
+            'Accept' => 'text/calendar, text/plain;q=0.9, */*;q=0.8',
+        ];
+        if ($ifNoneMatch !== null && $ifNoneMatch !== '') {
+            $headers['If-None-Match'] = $ifNoneMatch;
+        }
+        if ($ifModifiedSince !== null && $ifModifiedSince !== '') {
+            $headers['If-Modified-Since'] = $ifModifiedSince;
+        }
 
         try {
-            $resp = $this->http->request('GET', $normalized);
+            $resp = $this->http->request('GET', $normalized, ['headers' => $headers]);
         } catch (GuzzleException $e) {
             throw new RuntimeException('Failed to fetch ICS feed: ' . $e->getMessage(), 0, $e);
         }
 
-        if ($resp->getStatusCode() >= 400) {
-            throw new RuntimeException('ICS feed returned HTTP ' . $resp->getStatusCode());
+        $status = $resp->getStatusCode();
+        if ($status >= 400) {
+            throw new RuntimeException('ICS feed returned HTTP ' . $status);
         }
 
-        return (string) $resp->getBody();
+        $etag = trim($resp->getHeaderLine('ETag'));
+        $lastModified = trim($resp->getHeaderLine('Last-Modified'));
+
+        return [
+            'status' => $status,
+            'body' => (string) $resp->getBody(),
+            'etag' => $etag !== '' ? $etag : null,
+            'last_modified' => $lastModified !== '' ? $lastModified : null,
+        ];
+    }
+
+    /**
+     * Fetches a read-only ICS / Webcal feed over HTTPS.
+     */
+    public function fetchIcsFeed(string $url): string
+    {
+        return $this->fetchIcsFeedDetailed($url)['body'];
     }
 
     /**

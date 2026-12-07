@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS pairing_sessions (
     redirect_uri TEXT DEFAULT NULL,
     scope TEXT DEFAULT NULL,
     state TEXT DEFAULT NULL,
-    status VARCHAR(16) NOT NULL DEFAULT 'pending', -- 'pending' | 'approved' | 'consumed' | 'expired'
+    status VARCHAR(16) NOT NULL DEFAULT 'pending', -- 'pending' | 'scanned' | 'approved' | 'consumed' | 'expired'
     user_id INTEGER DEFAULT NULL,
     auth_code VARCHAR(128) DEFAULT NULL UNIQUE,
     expires_at VARCHAR(32) NOT NULL,
@@ -74,3 +74,18 @@ CREATE TABLE IF NOT EXISTS event_map (
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_map_ical_uid ON event_map (upstream_id, ical_uid);
+
+-- Cached ICS payloads populated by bin/sync-ics.php (cron) or on-demand fallback.
+-- Note: For MySQL with large ICS feeds, MEDIUMTEXT/LONGTEXT is recommended for raw_ics.
+CREATE TABLE IF NOT EXISTS ics_cache (
+    upstream_id INTEGER PRIMARY KEY,
+    raw_ics TEXT NOT NULL,
+    etag VARCHAR(255) DEFAULT NULL,
+    last_modified VARCHAR(255) DEFAULT NULL,
+    content_hash VARCHAR(64) DEFAULT NULL,
+    event_count INTEGER NOT NULL DEFAULT 0,
+    last_fetched_at VARCHAR(32) DEFAULT NULL,
+    last_status VARCHAR(32) NOT NULL DEFAULT 'pending', -- 'ok' | 'not_modified' | 'error'
+    last_error TEXT DEFAULT NULL,
+    updated_at VARCHAR(32) NOT NULL
+);

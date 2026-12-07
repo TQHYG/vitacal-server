@@ -1,0 +1,4 @@
+# Periodically fetch all enabled external ICS/Webcal subscriptions into ics_cache.
+# Adjust paths and PHP binary for your server environment.
+
+*/30 * * * * /usr/bin/php /var/www/psvcal-server/bin/sync-ics.php >> /var/www/psvcal-server/storage/logs/ics-sync.log 2>&1

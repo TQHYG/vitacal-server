@@ -4,8 +4,9 @@ PHP 8.2+ protocol bridge server (`https://psvcal.tqhyg.net`) translating PS Vita
 
 ## Features
 
-- **PS Vita WebKit-compatible QR Pairing** (`/o/oauth2/auth`): Zero modern JS, server-rendered static PNG QR code, `<meta http-equiv="refresh" content="3">` auto-polling, and plain HTML form fallback.
-- **GitHub OAuth WebUI**: Manage multiple CalDAV and ICS/Webcal upstreams from phone or desktop, with AES-256-GCM encryption at rest for CalDAV credentials.
+- **Bootstrap 5 WebUI**: Phone/desktop management console powered by Bootstrap 5 CSS & JS, GitHub OAuth sign-in, AES-256-GCM encryption at rest for CalDAV credentials, and ICS sync status monitoring.
+- **PS Vita Pseudo-Bootstrap QR Pairing** (`/o/oauth2/auth`): Simplified Bootstrap-themed CSS tailored for PS Vita's legacy WebKit (left: static PNG QR code, right: 3-state status `未扫码 / 已扫码 / 已授权` + manual refresh button) using ES5 `XMLHttpRequest` polling (`/o/oauth2/status`).
+- **Scheduled ICS / Webcal Subscription Sync**: Cron CLI script (`bin/sync-ics.php`) periodically pulls external ICS feeds with HTTP ETag / Last-Modified caching into `ics_cache` for fast, reliable PS Vita syncing.
 - **Google Calendar API v3 Bridge**: Aggregates all upstreams into color-coded calendars (`calendarList.list`) and bridges events (`events.list`, `insert`, `update`, `patch`, `delete`) via `sabre/vobject` and WebDAV.
 - **Full Traffic Capture Logger**: Records every incoming HTTP request (method, URI, query, headers, raw body) and response summary to `storage/logs/capture.jsonl` for real-hardware debugging.
 
@@ -25,3 +26,19 @@ php -r 'echo "base64:" . base64_encode(random_bytes(32)) . PHP_EOL;'
 Configure GitHub OAuth credentials (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`) in `.env`, and deploy with Nginx using [`deploy/nginx.conf.example`](deploy/nginx.conf.example).
 
 SQLite (`storage/psvcal.sqlite`) initializes automatically on first request; for MySQL, update `DB_DSN` and import `database/schema.sql`.
+
+## Scheduled ICS Subscription Sync (Cron)
+
+Add a cron job using [`deploy/crontab.example`](deploy/crontab.example):
+
+```cron
+*/30 * * * * /usr/bin/php /var/www/psvcal-server/bin/sync-ics.php >> /var/www/psvcal-server/storage/logs/ics-sync.log 2>&1
+```
+
+Manual CLI usage:
+
+```bash
+php bin/sync-ics.php                 # Sync all enabled ICS subscriptions
+php bin/sync-ics.php --upstream-id=1 # Sync a single ICS upstream
+php bin/sync-ics.php --force         # Ignore ETag / Last-Modified and force refresh
+```

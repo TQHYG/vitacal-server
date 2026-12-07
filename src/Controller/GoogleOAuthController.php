@@ -16,7 +16,7 @@ use PsvCal\Http\Response;
 
 /**
  * Emulates Google OAuth 2.0 endpoints for PS Vita's native Calendar app.
- * Strictly avoids modern JS on /o/oauth2/auth for PS Vita WebKit compatibility.
+ * Uses simplified pseudo-Bootstrap CSS + ES5 XMLHttpRequest polling for PS Vita WebKit compatibility.
  */
 final class GoogleOAuthController
 {
@@ -34,7 +34,7 @@ final class GoogleOAuthController
             $session = $this->findPairingByToken($existingToken);
             if ($session === null) {
                 return $this->renderVitaMessage(
-                    '配对会话不存在 / Pairing Not Found',
+                    '配对会话不存在',
                     '当前配对二维码已失效，请返回日历重新发起登录。',
                     404
                 );
@@ -46,10 +46,10 @@ final class GoogleOAuthController
         if ($this->isExpired((string) $session['expires_at']) || $session['status'] === 'expired') {
             $this->markPairingExpired((int) $session['id']);
             return $this->renderVitaMessage(
-                '二维码已过期 / Pairing Expired',
-                '配对二维码已超时，请点击下方按钮重新生成。',
+                '二维码已过期',
+                '配对二维码已超时，请重新发起登录或点击下方按钮重试。',
                 200,
-                '<p><a href="' . $this->e($request->path() . ($request->queryString() !== '' ? '?' . $request->queryString() : '')) . '">重新生成二维码 / Retry</a></p>'
+                '<p><a class="btn btn-primary" href="' . $this->e($request->path()) . '">重新生成二维码</a></p>'
             );
         }
 
@@ -59,12 +59,52 @@ final class GoogleOAuthController
 
         if ($session['status'] === 'consumed') {
             return $this->renderVitaMessage(
-                '已完成授权 / Already Completed',
+                '已完成授权',
                 '此配对码已被使用，请返回 PS Vita 日历等待同步。'
             );
         }
 
         return $this->renderVitaQrPage($request->path(), $session);
+    }
+
+    /**
+     * Lightweight JSON polling endpoint for PS Vita browser ES5 XMLHttpRequest.
+     * GET /o/oauth2/status?pairing_token=...
+     */
+    public function pairingStatus(Request $request): Response
+    {
+        $token = trim($request->query('pairing_token'));
+        $authPath = trim($request->query('auth_path', '/o/oauth2/auth'));
+        if (!in_array($authPath, ['/o/oauth2/auth', '/o/oauth2/v2/auth'], true)) {
+            $authPath = '/o/oauth2/auth';
+        }
+
+        if ($token === '') {
+            return Response::json(['status' => 'not_found', 'label' => '未找到会话'], 404);
+        }
+
+        $session = $this->findPairingByToken($token);
+        if ($session === null) {
+            return Response::json(['status' => 'not_found', 'label' => '未找到会话'], 404);
+        }
+
+        $status = (string) $session['status'];
+        if ($status !== 'approved' && $status !== 'consumed' && $this->isExpired((string) $session['expires_at'])) {
+            $this->markPairingExpired((int) $session['id']);
+            $status = 'expired';
+        }
+
+        $meta = $this->statusMeta($status);
+        $redirectUrl = $status === 'approved'
+            ? ($authPath . '?pairing_token=' . rawurlencode($token))
+            : null;
+
+        return Response::json([
+            'status' => $status,
+            'label' => $meta['label'],
+            'description' => $meta['description'],
+            'redirect_url' => $redirectUrl,
+        ]);
     }
 
     public function qrImage(Request $request): Response
@@ -188,46 +228,215 @@ final class GoogleOAuthController
     }
 
     /**
+     * Pseudo-Bootstrap simplified layout (left QR, right 3-state status + manual refresh)
+     * with pure ES5 XMLHttpRequest polling for PS Vita's legacy WebKit browser.
+     *
      * @param array<string, mixed> $session
      */
     private function renderVitaQrPage(string $authPath, array $session): Response
     {
         $token = (string) $session['pairing_token'];
         $userCode = (string) $session['user_code'];
-        $pollUrl = $authPath . '?pairing_token=' . rawurlencode($token);
+        $status = (string) ($session['status'] ?? 'pending');
+        $meta = $this->statusMeta($status);
+
         $qrImgUrl = '/o/oauth2/qr?token=' . rawurlencode($token);
+        $statusApiUrl = '/o/oauth2/status?pairing_token=' . rawurlencode($token)
+            . '&auth_path=' . rawurlencode($authPath);
         $pairUrl = rtrim($this->config->get('APP_URL', 'https://psvcal.tqhyg.net'), '/') . '/pair/' . $token;
 
-        // Strictly zero JavaScript for legacy PS Vita WebKit compatibility
+        $pendingCls = $status === 'pending' ? 'step step-active' : 'step';
+        $scannedCls = $status === 'scanned' ? 'step step-active' : 'step';
+        $approvedCls = $status === 'approved' ? 'step step-active' : 'step';
+
+        $jsTokenUrl = json_encode($statusApiUrl, JSON_UNESCAPED_SLASHES) ?: '""';
+
         $html = '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">' . "\n"
             . '<html><head>'
             . '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">'
-            . '<meta http-equiv="refresh" content="3;url=' . $this->e($pollUrl) . '">'
-            . '<title>PSVCal Sign In</title>'
+            . '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            . '<title>PSVCal 扫码授权</title>'
             . '<style type="text/css">'
-            . 'body{font-family:sans-serif;background:#101820;color:#f2f5f7;margin:0;padding:16px;text-align:center;}'
-            . '.box{background:#1b2836;border:1px solid #2e455c;padding:16px;margin:0 auto;max-width:520px;}'
-            . 'h1{font-size:20px;margin:0 0 8px 0;}'
-            . 'p{font-size:14px;line-height:1.5;margin:8px 0;}'
-            . '.qr{background:#ffffff;padding:8px;display:inline-block;margin:10px 0;}'
-            . '.code{font-size:22px;font-weight:bold;letter-spacing:2px;color:#5fd1ff;margin:8px 0;}'
-            . '.url{font-size:12px;color:#b8c7d4;word-break:break-all;}'
-            . '.btn{background:#2d7dd2;color:#ffffff;border:none;padding:10px 20px;font-size:15px;}'
+            . $this->pseudoBootstrapCss()
             . '</style></head><body>'
-            . '<div class="box">'
-            . '<h1>PSVCal 扫码配对</h1>'
-            . '<p>请使用手机扫描下方二维码，登录 GitHub 并确认绑定您的日历账号。</p>'
-            . '<div class="qr"><img src="' . $this->e($qrImgUrl) . '" width="180" height="180" alt="Pairing QR"></div>'
-            . '<div class="code">' . $this->e($userCode) . '</div>'
-            . '<p class="url">' . $this->e($pairUrl) . '</p>'
-            . '<p>页面每 3 秒自动检测配对状态…</p>'
-            . '<form method="GET" action="' . $this->e($authPath) . '">'
+            . '<div class="navbar"><div class="container"><span class="navbar-brand">PSVCal</span>'
+            . '<span class="navbar-sub">PS Vita 日历授权配对</span></div></div>'
+            . '<div class="container">'
+            . '<div class="card">'
+            . '<div class="card-header">扫码登录与设备配对</div>'
+            . '<div class="card-body">'
+            . '<table class="layout-table" cellpadding="0" cellspacing="0"><tr>'
+            // Left column: QR code + confirmation code
+            . '<td class="col-qr" valign="top">'
+            . '<div class="qr-frame">'
+            . '<img src="' . $this->e($qrImgUrl) . '" width="188" height="188" alt="配对二维码">'
+            . '</div>'
+            . '<div class="code-label">配对确认码</div>'
+            . '<div class="code-pill">' . $this->e($userCode) . '</div>'
+            . '</td>'
+            // Right column: QR status (未扫码 / 已扫码 / 已授权) + manual refresh button
+            . '<td class="col-status" valign="top">'
+            . '<div class="status-title">当前二维码状态</div>'
+            . '<div class="status-badge-wrap">'
+            . '<span id="qr-status-badge" class="badge ' . $this->e($meta['badge_class']) . '">' . $this->e($meta['label']) . '</span>'
+            . '</div>'
+            . '<p id="qr-status-desc" class="status-desc">' . $this->e($meta['description']) . '</p>'
+            . '<div class="step-list">'
+            . '<span id="step-pending" class="' . $pendingCls . '">1. 未扫码</span>'
+            . '<span class="step-arrow">&gt;</span>'
+            . '<span id="step-scanned" class="' . $scannedCls . '">2. 已扫码</span>'
+            . '<span class="step-arrow">&gt;</span>'
+            . '<span id="step-approved" class="' . $approvedCls . '">3. 已授权</span>'
+            . '</div>'
+            . '<div class="action-bar">'
+            . '<form method="GET" action="' . $this->e($authPath) . '" style="display:inline;margin:0;">'
             . '<input type="hidden" name="pairing_token" value="' . $this->e($token) . '">'
-            . '<input class="btn" type="submit" value="立即刷新状态 / Refresh">'
+            . '<input type="submit" id="btn-manual-refresh" class="btn btn-primary" value="手动刷新状态">'
             . '</form>'
-            . '</div></body></html>';
+            . '</div>'
+            . '<p id="qr-last-check" class="text-muted small">自动轮询状态中…</p>'
+            . '<p class="text-muted small url-text">配对链接：' . $this->e($pairUrl) . '</p>'
+            . '</td>'
+            . '</tr></table>'
+            . '</div>'
+            . '</div>'
+            . '</div>'
+            // Strictly ES5 JavaScript (XMLHttpRequest + setInterval) for legacy PS Vita WebKit
+            . '<script type="text/javascript">' . "\n"
+            . '(function(){'
+            . 'var apiUrl=' . $jsTokenUrl . ';'
+            . 'var timer=null;'
+            . 'var badgeEl=document.getElementById("qr-status-badge");'
+            . 'var descEl=document.getElementById("qr-status-desc");'
+            . 'var checkEl=document.getElementById("qr-last-check");'
+            . 'var stepPending=document.getElementById("step-pending");'
+            . 'var stepScanned=document.getElementById("step-scanned");'
+            . 'var stepApproved=document.getElementById("step-approved");'
+            . 'function setSteps(st){'
+            . '  if(stepPending){stepPending.className=(st==="pending")?"step step-active":"step";}'
+            . '  if(stepScanned){stepScanned.className=(st==="scanned")?"step step-active":"step";}'
+            . '  if(stepApproved){stepApproved.className=(st==="approved"||st==="consumed")?"step step-active":"step";}'
+            . '}'
+            . 'function applyState(st,label,desc){'
+            . '  var cls="badge badge-secondary";'
+            . '  if(st==="scanned"){cls="badge badge-warning";}'
+            . '  else if(st==="approved"||st==="consumed"){cls="badge badge-success";}'
+            . '  else if(st==="expired"||st==="not_found"){cls="badge badge-danger";}'
+            . '  if(badgeEl){badgeEl.className=cls;badgeEl.innerHTML=label;}'
+            . '  if(descEl&&desc){descEl.innerHTML=desc;}'
+            . '  setSteps(st);'
+            . '}'
+            . 'function nowText(){'
+            . '  var d=new Date();'
+            . '  var hh=(d.getHours()<10?"0":"")+d.getHours();'
+            . '  var mm=(d.getMinutes()<10?"0":"")+d.getMinutes();'
+            . '  var ss=(d.getSeconds()<10?"0":"")+d.getSeconds();'
+            . '  return hh+":"+mm+":"+ss;'
+            . '}'
+            . 'function poll(){'
+            . '  var xhr;'
+            . '  try{xhr=new XMLHttpRequest();}catch(e){return;}'
+            . '  xhr.open("GET",apiUrl+"&_="+(new Date().getTime()),true);'
+            . '  xhr.onreadystatechange=function(){'
+            . '    if(xhr.readyState!==4){return;}'
+            . '    if(xhr.status!==200){'
+            . '      if(checkEl){checkEl.innerHTML="状态检测失败，请点击「手动刷新状态」重试 ("+nowText()+")";}'
+            . '      return;'
+            . '    }'
+            . '    var data;'
+            . '    try{data=JSON.parse(xhr.responseText);}catch(err){return;}'
+            . '    if(!data||!data.status){return;}'
+            . '    applyState(data.status,data.label||data.status,data.description||"");'
+            . '    if(checkEl){checkEl.innerHTML="上次检测："+nowText();}'
+            . '    if(data.status==="approved"&&data.redirect_url){'
+            . '      if(timer){clearInterval(timer);timer=null;}'
+            . '      window.location.href=data.redirect_url;'
+            . '    }else if(data.status==="expired"||data.status==="consumed"||data.status==="not_found"){'
+            . '      if(timer){clearInterval(timer);timer=null;}'
+            . '    }'
+            . '  };'
+            . '  xhr.send(null);'
+            . '}'
+            . 'timer=setInterval(poll,2000);'
+            . 'poll();'
+            . '})();'
+            . '</script>'
+            . '</body></html>';
 
         return Response::html($html);
+    }
+
+    /**
+     * @return array{label: string, description: string, badge_class: string}
+     */
+    private function statusMeta(string $status): array
+    {
+        return match ($status) {
+            'scanned' => [
+                'label' => '已扫码',
+                'description' => '手机已扫描二维码，请在手机浏览器完成 GitHub 登录并点击「确认绑定」。',
+                'badge_class' => 'badge-warning',
+            ],
+            'approved' => [
+                'label' => '已授权',
+                'description' => '手机端已确认授权，正在自动返回 PS Vita 日历应用…',
+                'badge_class' => 'badge-success',
+            ],
+            'consumed' => [
+                'label' => '已授权',
+                'description' => '授权流程已完成，请返回 PS Vita 日历应用。',
+                'badge_class' => 'badge-success',
+            ],
+            'expired' => [
+                'label' => '已过期',
+                'description' => '二维码已超时失效，请点击「手动刷新状态」或重新发起登录。',
+                'badge_class' => 'badge-danger',
+            ],
+            default => [
+                'label' => '未扫码',
+                'description' => '请使用手机扫描左侧二维码，绑定您的 PSVCal 日历账号。',
+                'badge_class' => 'badge-secondary',
+            ],
+        };
+    }
+
+    /**
+     * Simplified CSS matching Bootstrap 5 light theme colors without flexbox/grid/CSS variables.
+     */
+    private function pseudoBootstrapCss(): string
+    {
+        return 'body{margin:0;padding:0;background:#f8f9fa;color:#212529;font-family:sans-serif;font-size:14px;line-height:1.5;}'
+            . '.navbar{background:#0d6efd;color:#ffffff;padding:10px 0;margin-bottom:16px;}'
+            . '.navbar-brand{font-size:18px;font-weight:bold;color:#ffffff;margin-right:10px;}'
+            . '.navbar-sub{font-size:13px;color:#dbeafe;}'
+            . '.container{width:92%;max-width:760px;margin:0 auto;}'
+            . '.card{background:#ffffff;border:1px solid #dee2e6;border-radius:6px;}'
+            . '.card-header{background:#f1f5f9;border-bottom:1px solid #dee2e6;padding:10px 16px;font-weight:bold;font-size:15px;color:#212529;}'
+            . '.card-body{padding:16px;}'
+            . '.layout-table{width:100%;border-collapse:collapse;}'
+            . '.col-qr{width:230px;text-align:center;padding-right:18px;border-right:1px solid #e9ecef;}'
+            . '.col-status{padding-left:20px;text-align:left;}'
+            . '.qr-frame{display:inline-block;padding:8px;background:#ffffff;border:1px solid #ced4da;border-radius:6px;}'
+            . '.code-label{font-size:12px;color:#6c757d;margin-top:8px;}'
+            . '.code-pill{display:inline-block;margin-top:4px;padding:4px 12px;background:#e9ecef;border-radius:4px;font-family:monospace;font-size:16px;font-weight:bold;letter-spacing:1px;color:#212529;}'
+            . '.status-title{font-size:13px;color:#6c757d;margin-bottom:6px;}'
+            . '.status-badge-wrap{margin-bottom:10px;}'
+            . '.badge{display:inline-block;padding:6px 14px;font-size:15px;font-weight:bold;border-radius:4px;color:#ffffff;}'
+            . '.badge-secondary{background:#6c757d;}'
+            . '.badge-warning{background:#ffc107;color:#212529;}'
+            . '.badge-success{background:#198754;}'
+            . '.badge-danger{background:#dc3545;}'
+            . '.status-desc{margin:0 0 12px 0;font-size:14px;color:#212529;}'
+            . '.step-list{margin:0 0 14px 0;padding:8px 10px;background:#f8f9fa;border:1px solid #e9ecef;border-radius:4px;font-size:12px;}'
+            . '.step{display:inline-block;padding:2px 6px;border-radius:3px;color:#6c757d;}'
+            . '.step-active{background:#0d6efd;color:#ffffff;font-weight:bold;}'
+            . '.step-arrow{color:#adb5bd;margin:0 4px;}'
+            . '.action-bar{margin:12px 0 10px 0;}'
+            . '.btn{display:inline-block;padding:8px 16px;font-size:14px;font-weight:bold;text-decoration:none;border:1px solid transparent;border-radius:4px;cursor:pointer;}'
+            . '.btn-primary{background:#0d6efd;border-color:#0d6efd;color:#ffffff;}'
+            . '.text-muted{color:#6c757d;}'
+            . '.small{font-size:12px;margin:4px 0;}'
+            . '.url-text{word-break:break-all;}';
     }
 
     /**
@@ -241,19 +450,21 @@ final class GoogleOAuthController
         $redirectUri = trim((string) ($session['redirect_uri'] ?? ''));
         $state = trim((string) ($session['state'] ?? ''));
 
-        // Legacy Google OOB flow (very common in 2013-era clients)
         if ($redirectUri === '' || str_starts_with(strtolower($redirectUri), 'urn:ietf:wg:oauth:2.0:oob')) {
             $html = '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">' . "\n"
                 . '<html><head>'
                 . '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">'
                 . '<title>Success code=' . $this->e($code) . '</title>'
-                . '<style type="text/css">body{font-family:sans-serif;background:#101820;color:#f2f5f7;padding:24px;text-align:center;}'
-                . 'input{font-size:16px;padding:8px;width:85%;max-width:460px;text-align:center;}</style>'
+                . '<style type="text/css">' . $this->pseudoBootstrapCss()
+                . '.code-input{width:90%;max-width:460px;padding:8px;font-size:15px;border:1px solid #ced4da;border-radius:4px;text-align:center;}</style>'
                 . '</head><body>'
-                . '<h1>授权成功 / Authorization Successful</h1>'
+                . '<div class="navbar"><div class="container"><span class="navbar-brand">PSVCal</span></div></div>'
+                . '<div class="container"><div class="card"><div class="card-header">已授权 / Authorization Successful</div>'
+                . '<div class="card-body" style="text-align:center;">'
+                . '<p><span class="badge badge-success">已授权</span></p>'
                 . '<p>如果日历应用未自动关闭此页面，请复制以下授权码：</p>'
-                . '<p><input type="text" readonly="readonly" value="' . $this->e($code) . '"></p>'
-                . '</body></html>';
+                . '<p><input class="code-input" type="text" readonly="readonly" value="' . $this->e($code) . '"></p>'
+                . '</div></div></div></body></html>';
             return Response::html($html);
         }
 
@@ -268,10 +479,14 @@ final class GoogleOAuthController
             . '<html><head>'
             . '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">'
             . '<meta http-equiv="refresh" content="0;url=' . $this->e($target) . '">'
-            . '<title>Redirecting...</title></head><body>'
+            . '<title>Redirecting...</title>'
+            . '<style type="text/css">' . $this->pseudoBootstrapCss() . '</style></head><body>'
+            . '<div class="navbar"><div class="container"><span class="navbar-brand">PSVCal</span></div></div>'
+            . '<div class="container"><div class="card"><div class="card-body" style="text-align:center;">'
+            . '<p><span class="badge badge-success">已授权</span></p>'
             . '<p>配对成功，正在返回日历应用…</p>'
-            . '<p><a href="' . $this->e($target) . '">点击此处继续 / Continue</a></p>'
-            . '</body></html>';
+            . '<p><a class="btn btn-primary" href="' . $this->e($target) . '">点击此处继续</a></p>'
+            . '</div></div></div></body></html>';
 
         return Response::redirect($target, 302, $fallbackHtml);
     }
@@ -422,8 +637,12 @@ final class GoogleOAuthController
         $html = '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">' . "\n"
             . '<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">'
             . '<title>' . $this->e($title) . '</title>'
-            . '<style type="text/css">body{font-family:sans-serif;background:#101820;color:#f2f5f7;padding:24px;text-align:center;}a{color:#5fd1ff;}</style>'
-            . '</head><body><h1>' . $this->e($title) . '</h1><p>' . $this->e($body) . '</p>' . $extraHtml . '</body></html>';
+            . '<style type="text/css">' . $this->pseudoBootstrapCss() . '</style>'
+            . '</head><body>'
+            . '<div class="navbar"><div class="container"><span class="navbar-brand">PSVCal</span></div></div>'
+            . '<div class="container"><div class="card"><div class="card-header">' . $this->e($title) . '</div>'
+            . '<div class="card-body" style="text-align:center;"><p>' . $this->e($body) . '</p>' . $extraHtml . '</div>'
+            . '</div></div></body></html>';
         return Response::html($html, $status);
     }
 
