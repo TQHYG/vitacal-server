@@ -86,6 +86,7 @@ try {
     $router->post('/upstreams', [$webUi, 'createUpstream']);
     $router->post('/upstreams/discover', [$webUi, 'discoverUpstreams']);
     $router->post('/upstreams/batch', [$webUi, 'createUpstreamsBatch']);
+    $router->post('/upstreams/{id}/update', [$webUi, 'updateUpstream']);
     $router->post('/upstreams/{id}/sync', [$webUi, 'syncUpstream']);
     $router->post('/upstreams/{id}/delete', [$webUi, 'deleteUpstream']);
     $router->post('/upstreams/{id}/default', [$webUi, 'setDefaultUpstream']);

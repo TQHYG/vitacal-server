@@ -188,8 +188,10 @@ final class UpstreamHttpLogger
         if (strlen($value) <= self::MAX_BODY_BYTES) {
             return $value;
         }
-        return substr($value, 0, self::MAX_BODY_BYTES)
-            . "\n...<truncated " . (strlen($value) - self::MAX_BODY_BYTES) . ' bytes>';
+        $cut = function_exists('mb_strcut')
+            ? mb_strcut($value, 0, self::MAX_BODY_BYTES, 'UTF-8')
+            : substr($value, 0, self::MAX_BODY_BYTES);
+        return $cut . "\n...<truncated " . (strlen($value) - strlen($cut)) . ' bytes>';
     }
 
     /**
@@ -202,7 +204,10 @@ final class UpstreamHttpLogger
             @mkdir($dir, 0775, true);
         }
 
-        $line = json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $line = json_encode(
+            $record,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+        );
         if ($line === false) {
             return;
         }

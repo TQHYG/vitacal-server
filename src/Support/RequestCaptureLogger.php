@@ -63,16 +63,19 @@ final class RequestCaptureLogger
         $contentType = $response->headers()['Content-Type'] ?? '';
         $isBinary = str_starts_with($contentType, 'image/');
 
+        $body = $response->body();
+        $preview = $isBinary
+            ? '<binary:' . strlen($body) . ' bytes>'
+            : (function_exists('mb_strcut') ? mb_strcut($body, 0, 2048, 'UTF-8') : substr($body, 0, 2048));
+
         $entry = [
             'type' => 'response',
             'request_id' => $this->requestId,
             'timestamp' => gmdate('Y-m-d\TH:i:s.v\Z'),
             'status' => $response->status(),
             'headers' => $response->headers(),
-            'body_length' => strlen($response->body()),
-            'body_preview' => $isBinary
-                ? '<binary:' . strlen($response->body()) . ' bytes>'
-                : substr($response->body(), 0, 2048),
+            'body_length' => strlen($body),
+            'body_preview' => $preview,
         ];
 
         $this->appendJsonLine($entry);
@@ -88,7 +91,10 @@ final class RequestCaptureLogger
             @mkdir($dir, 0775, true);
         }
 
-        $line = json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $line = json_encode(
+            $record,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+        );
         if ($line === false) {
             return;
         }

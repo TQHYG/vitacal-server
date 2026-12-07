@@ -687,11 +687,80 @@ XML;
             throw new RuntimeException('CalDAV PUT returned HTTP ' . $status);
         }
 
+        $etag = trim($resp->getHeaderLine('ETag'));
+        if ($etag === '') {
+            $etag = $this->fetchResourceEtag($resourceUrl, $username, $password) ?? '';
+        }
+
         return [
             'href' => $resourceUrl,
-            'etag' => trim($resp->getHeaderLine('ETag')),
+            'etag' => $etag,
             'status' => $status,
         ];
+    }
+
+    /**
+     * Fetches the real upstream ETag for a single CalDAV resource (HEAD first, then PROPFIND Depth: 0 fallback).
+     * Used when a server (e.g. Nextcloud/SabreDAV) omits the ETag header on PUT 201 Created.
+     */
+    public function fetchResourceEtag(
+        string $resourceUrl,
+        ?string $username,
+        ?string $password
+    ): ?string {
+        $baseOptions = [
+            'timeout' => 8.0,
+            'connect_timeout' => 5.0,
+        ];
+        if ($username !== null && $username !== '') {
+            $baseOptions['auth'] = [$username, $password ?? ''];
+        }
+
+        // 1. Lightweight HEAD request
+        try {
+            [$headResp] = $this->sendRequest('caldav.head_etag', 'HEAD', $resourceUrl, $baseOptions, 'CalDAV HEAD ETag failed');
+            if ($headResp->getStatusCode() >= 200 && $headResp->getStatusCode() < 300) {
+                $etag = trim($headResp->getHeaderLine('ETag'));
+                if ($etag !== '') {
+                    return $etag;
+                }
+            }
+        } catch (RuntimeException) {
+            // Fall through to PROPFIND
+        }
+
+        // 2. Fallback: PROPFIND Depth: 0 requesting only <d:getetag/>
+        $propfindOptions = $baseOptions;
+        $propfindOptions['headers'] = [
+            'Depth' => '0',
+            'Content-Type' => 'application/xml; charset=utf-8',
+        ];
+        $propfindOptions['body'] = '<?xml version="1.0" encoding="utf-8" ?>'
+            . '<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>';
+
+        try {
+            [$pfResp, $pfBody] = $this->sendRequest('caldav.propfind_etag', 'PROPFIND', $resourceUrl, $propfindOptions, 'CalDAV PROPFIND ETag failed');
+            if ($pfResp->getStatusCode() >= 200 && $pfResp->getStatusCode() < 300) {
+                $xml = $this->loadXml($pfBody);
+                if ($xml !== null) {
+                    $responses = $xml->xpath("//*[local-name()='response']");
+                    if (is_array($responses)) {
+                        foreach ($responses as $respNode) {
+                            foreach ($this->extractOkPropNodes($respNode) as $propContainer) {
+                                $et = $propContainer->xpath("./*[local-name()='getetag']");
+                                if (is_array($et) && $et !== [] && trim((string) $et[0]) !== '') {
+                                    return trim((string) $et[0]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException) {
+            // Non-fatal; caller will fall back to hash ETag if needed
+        }
+
+        return null;
     }
 
     /**

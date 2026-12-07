@@ -248,6 +248,36 @@ final class WebUiController
         })
         .catch(function (e) { busy('batch-spinner', btn, false); showErr('batch-error', '请求失败：' + e); });
     });
+
+    // --- Edit existing upstream modal ---
+    var editModalEl = $('editUpstreamModal');
+    var editForm = $('edit-upstream-form');
+    var editNameInput = $('edit-up-name');
+    if (editModalEl && editForm && editNameInput) {
+      var editPicker = buildPicker($('edit-color-picker'), '#4986e7', function (hex) {
+        var p = presetByHex(hex);
+        $('edit-color-id').value = p ? p.id : '';
+        $('edit-color-hex').value = hex;
+        $('edit-color-dot').style.background = hex;
+        $('edit-color-label').textContent = labelFor(hex);
+        $('edit-color-preview').style.borderLeftColor = hex;
+      });
+      editNameInput.addEventListener('input', function () {
+        $('edit-preview-name').textContent = editNameInput.value || '示例日程';
+      });
+      Array.prototype.forEach.call(document.querySelectorAll('.js-edit-upstream'), function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-id') || '';
+          var name = btn.getAttribute('data-name') || '';
+          var color = normHex(btn.getAttribute('data-color') || '') || '#4986e7';
+          editForm.action = '/upstreams/' + encodeURIComponent(id) + '/update';
+          editNameInput.value = name;
+          $('edit-preview-name').textContent = name || '示例日程';
+          editPicker.set(color);
+          bootstrap.Modal.getOrCreateInstance(editModalEl).show();
+        });
+      });
+    }
   });
 })();
 JS;
@@ -340,8 +370,12 @@ JS;
                     . '<div class="small text-body-secondary text-break mt-1">' . $this->e((string) $up['url']) . '</div>'
                     . $syncInfoHtml
                     . '</div>'
-                    . '<div class="d-flex gap-1">'
+                    . '<div class="d-flex flex-wrap gap-1">'
                     . $extraActionBtn
+                    . '<button type="button" class="btn btn-outline-dark btn-sm js-edit-upstream"'
+                    . ' data-id="' . $id . '"'
+                    . ' data-name="' . $this->e((string) $up['name']) . '"'
+                    . ' data-color="' . $this->e((string) $up['background_color']) . '">编辑</button>'
                     . '<form method="POST" action="/upstreams/' . $id . '/delete" class="d-inline" onsubmit="return confirm(\'确定删除此上游日历？\');">'
                     . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
                     . '<button class="btn btn-outline-danger btn-sm" type="submit">删除</button></form>'
@@ -457,6 +491,33 @@ JS;
             . '<button type="button" class="btn btn-dark" id="batch-submit">'
             . '<span class="spinner-border spinner-border-sm me-1 d-none" id="batch-spinner"></span>导入已勾选日历</button>'
             . '</div>'
+            . '</div></div></div>'
+            // --- Edit existing upstream modal ---
+            . '<div class="modal fade" id="editUpstreamModal" tabindex="-1" aria-hidden="true">'
+            . '<div class="modal-dialog"><div class="modal-content">'
+            . '<form method="POST" action="" id="edit-upstream-form">'
+            . '<input type="hidden" name="csrf" value="' . $this->e($csrf) . '">'
+            . '<div class="modal-header"><h5 class="modal-title">编辑上游日历</h5>'
+            . '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>'
+            . '<div class="modal-body">'
+            . '<div class="mb-3">'
+            . '<label class="form-label" for="edit-up-name">日历名称</label>'
+            . '<input class="form-control" id="edit-up-name" type="text" name="name" required maxlength="120" placeholder="请输入日历名称">'
+            . '</div>'
+            . '<div class="mb-2">'
+            . '<label class="form-label d-flex justify-content-between align-items-center">显示颜色'
+            . '<span class="color-pill"><span class="dot" id="edit-color-dot"></span><span id="edit-color-label"></span></span></label>'
+            . '<input type="hidden" name="color_id" id="edit-color-id" value="16">'
+            . '<input type="hidden" name="background_color" id="edit-color-hex" value="#4986e7">'
+            . '<div id="edit-color-picker"></div>'
+            . '<div class="cal-preview mt-2" id="edit-color-preview">PS Vita 日历预览 · <span id="edit-preview-name">示例日程</span></div>'
+            . '</div>'
+            . '</div>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>'
+            . '<button type="submit" class="btn btn-dark">保存修改</button>'
+            . '</div>'
+            . '</form>'
             . '</div></div></div>'
             . '<script>window.PSVCAL_PALETTE = ' . $paletteJson . ';</script>'
             . '<script>' . self::DASHBOARD_JS . '</script>';
@@ -960,6 +1021,75 @@ JS;
         }
         return strtolower($parts['host']) . (isset($parts['port']) ? ':' . $parts['port'] : '')
             . rtrim(rawurldecode($parts['path'] ?? ''), '/');
+    }
+
+    /**
+     * Updates an existing upstream's display name and color (and bumps updated_at so PSV refreshes ctag/etag).
+     *
+     * @param array<string, string> $params
+     */
+    public function updateUpstream(Request $request, array $params): Response
+    {
+        $user = $this->currentUser();
+        if ($user === null) {
+            return Response::redirect('/');
+        }
+        if (!$this->verifyCsrf($request->post('csrf'))) {
+            return Response::html('Invalid CSRF token', 403);
+        }
+
+        $id = (int) ($params['id'] ?? 0);
+        $userId = (int) $user['id'];
+        $name = trim($request->post('name'));
+        if ($id <= 0 || $name === '') {
+            $this->flash('danger', '日历名称不能为空。');
+            return Response::redirect('/');
+        }
+        if (mb_strlen($name) > 120) {
+            $name = mb_substr($name, 0, 120);
+        }
+
+        $rawColorId = trim($request->post('color_id'));
+        $rawBgColor = trim($request->post('background_color'));
+        if ($rawBgColor === '' && $rawColorId !== '' && !isset(self::COLOR_PRESETS[$rawColorId])) {
+            $this->flash('danger', '颜色编号不合法，请重新选择。');
+            return Response::redirect('/');
+        }
+        if ($rawBgColor !== '' && $this->normalizeHex($rawBgColor) === null) {
+            $this->flash('danger', '自定义颜色格式不合法（需为 #RRGGBB）。');
+            return Response::redirect('/');
+        }
+
+        [$colorId, $bgColor] = $this->resolveColor($rawColorId, $rawBgColor);
+
+        $existing = $this->db->createQueryBuilder()
+            ->select('id')
+            ->from('upstreams')
+            ->where('id = :id')
+            ->andWhere('user_id = :uid')
+            ->setParameter('id', $id)
+            ->setParameter('uid', $userId)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative();
+
+        if (!is_array($existing)) {
+            $this->flash('danger', '未找到对应的上游日历。');
+            return Response::redirect('/');
+        }
+
+        $this->db->update('upstreams', [
+            'name' => $name,
+            'color_id' => $colorId,
+            'background_color' => $bgColor,
+            'updated_at' => Database::nowUtc(),
+        ], [
+            'id' => $id,
+            'user_id' => $userId,
+        ]);
+
+        $this->flash('success', sprintf('已更新上游日历「%s」（%s），PS Vita 下次同步时将自动刷新。', $name, $bgColor));
+        return Response::redirect('/');
     }
 
     /**
