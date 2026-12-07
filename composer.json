@@ -1,0 +1,28 @@
+{
+    "name": "tqhyg/psvcal-server",
+    "description": "PS Vita Calendar Google API v3 to CalDAV/ICS bridge server",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-gd": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-pdo": "*",
+        "ext-simplexml": "*",
+        "chillerlan/php-qrcode": "^5.0",
+        "guzzlehttp/guzzle": "^7.9",
+        "sabre/vobject": "^4.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "PsvCal\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true
+    }
+}

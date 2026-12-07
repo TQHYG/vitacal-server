@@ -1,0 +1,8 @@
+/vendor/
+/.env
+/storage/logs/*.jsonl
+/storage/logs/*.log
+/storage/*.sqlite
+/storage/*.sqlite-*
+.DS_Store
+Thumbs.db

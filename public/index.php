@@ -1,0 +1,114 @@
+<?php
+
+declare(strict_types=1);
+
+use PsvCal\Config;
+use PsvCal\Controller\GitHubAuthController;
+use PsvCal\Controller\GoogleCalendarController;
+use PsvCal\Controller\GoogleOAuthController;
+use PsvCal\Controller\WebUiController;
+use PsvCal\Database;
+use PsvCal\Http\Request;
+use PsvCal\Http\Response;
+use PsvCal\Http\Router;
+use PsvCal\Service\CalDavClient;
+use PsvCal\Service\CalendarBridgeService;
+use PsvCal\Service\IcsConverter;
+use PsvCal\Support\Crypto;
+use PsvCal\Support\RequestCaptureLogger;
+
+$baseDir = dirname(__DIR__);
+require_once $baseDir . '/vendor/autoload.php';
+
+$config = new Config($baseDir);
+$request = Request::fromGlobals();
+
+// 1. Capture EVERY incoming request (Method, URI, Query, Headers, Body) before routing
+$captureLogger = new RequestCaptureLogger(
+    $config->getBool('CAPTURE_LOG_ENABLED', true),
+    $config->resolvePath($config->get('CAPTURE_LOG_PATH', 'storage/logs/capture.jsonl'))
+);
+$captureLogger->logRequest($request);
+
+// 2. Start PHP session for WebUI / GitHub OAuth
+if (session_status() === PHP_SESSION_NONE && PHP_SAPI !== 'cli') {
+    session_set_cookie_params([
+        'lifetime' => 86400 * 7,
+        'path' => '/',
+        'secure' => $request->scheme() === 'https',
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    session_start();
+}
+
+try {
+    $database = new Database($config);
+    $pdo = $database->pdo();
+    $crypto = new Crypto($config->get('APP_ENC_KEY', ''));
+
+    $calDavClient = new CalDavClient();
+    $icsConverter = new IcsConverter();
+    $bridgeService = new CalendarBridgeService($pdo, $crypto, $calDavClient, $icsConverter);
+
+    $googleOAuth = new GoogleOAuthController($config, $pdo);
+    $googleCalendar = new GoogleCalendarController($pdo, $bridgeService);
+    $githubAuth = new GitHubAuthController($config, $pdo);
+    $webUi = new WebUiController($pdo, $crypto);
+
+    $router = new Router();
+
+    // --- Health check ---
+    $router->get('/health', static fn (): Response => Response::json([
+        'status' => 'ok',
+        'service' => 'psvcal-server',
+        'time' => Database::nowUtc(),
+    ]));
+
+    // --- Phone/Desktop WebUI & GitHub OAuth ---
+    $router->get('/', [$webUi, 'dashboard']);
+    $router->get('/auth/github', [$githubAuth, 'redirect']);
+    $router->get('/auth/github/callback', [$githubAuth, 'callback']);
+    $router->post('/auth/logout', [$githubAuth, 'logout']);
+    $router->get('/pair/{token}', [$webUi, 'pairView']);
+    $router->post('/pair/{token}/confirm', [$webUi, 'pairConfirm']);
+    $router->post('/upstreams', [$webUi, 'createUpstream']);
+    $router->post('/upstreams/{id}/delete', [$webUi, 'deleteUpstream']);
+    $router->post('/upstreams/{id}/default', [$webUi, 'setDefaultUpstream']);
+    $router->post('/tokens/{id}/revoke', [$webUi, 'revokeToken']);
+
+    // --- Google OAuth 2.0 Emulation (PS Vita Browser + Calendar App) ---
+    $router->get('/o/oauth2/auth', [$googleOAuth, 'authorize']);
+    $router->get('/o/oauth2/v2/auth', [$googleOAuth, 'authorize']);
+    $router->get('/o/oauth2/qr', [$googleOAuth, 'qrImage']);
+    $router->post('/o/oauth2/token', [$googleOAuth, 'token']);
+    $router->post('/oauth2/v3/token', [$googleOAuth, 'token']);
+    $router->post('/oauth2/v4/token', [$googleOAuth, 'token']);
+    $router->post('/token', [$googleOAuth, 'token']);
+    $router->get('/oauth2/v1/userinfo', [$googleOAuth, 'userinfo']);
+    $router->get('/oauth2/v2/userinfo', [$googleOAuth, 'userinfo']);
+    $router->get('/oauth2/v3/userinfo', [$googleOAuth, 'userinfo']);
+
+    // --- Google Calendar API v3 Bridge ---
+    $router->get('/calendar/v3/users/me/calendarList', [$googleCalendar, 'calendarList']);
+    $router->get('/calendar/v3/users/me/calendarList/{calendarId}', [$googleCalendar, 'calendarListGet']);
+    $router->get('/calendar/v3/calendars/{calendarId}', [$googleCalendar, 'calendarGet']);
+    $router->get('/calendar/v3/calendars/{calendarId}/events', [$googleCalendar, 'eventsList']);
+    $router->get('/calendar/v3/calendars/{calendarId}/events/{eventId}', [$googleCalendar, 'eventGet']);
+    $router->post('/calendar/v3/calendars/{calendarId}/events', [$googleCalendar, 'eventInsert']);
+    $router->put('/calendar/v3/calendars/{calendarId}/events/{eventId}', [$googleCalendar, 'eventUpdate']);
+    $router->patch('/calendar/v3/calendars/{calendarId}/events/{eventId}', [$googleCalendar, 'eventUpdate']);
+    $router->delete('/calendar/v3/calendars/{calendarId}/events/{eventId}', [$googleCalendar, 'eventDelete']);
+    $router->get('/calendar/v3/colors', [$googleCalendar, 'colors']);
+    $router->get('/calendar/v3/users/me/settings', [$googleCalendar, 'settings']);
+
+    $response = $router->dispatch($request);
+} catch (\Throwable $e) {
+    $message = $config->getBool('APP_DEBUG', false)
+        ? $e->getMessage()
+        : 'Internal server error.';
+    $response = Response::googleError(500, $message, 'backendError');
+}
+
+$captureLogger->logResponse($response);
+$response->send();
