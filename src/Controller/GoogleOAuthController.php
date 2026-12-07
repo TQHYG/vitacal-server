@@ -517,9 +517,9 @@ final class GoogleOAuthController
     private function pseudoBootstrapCss(): string
     {
         return 'body{margin:0;padding:0;background:#f8f9fa;color:#212529;font-family:sans-serif;font-size:14px;line-height:1.5;}'
-            . '.navbar{background:#0d6efd;color:#ffffff;padding:10px 0;margin-bottom:16px;}'
+            . '.navbar{background:#000000;color:#ffffff;padding:10px 0;margin-bottom:16px;border-bottom:1px solid #222222;}'
             . '.navbar-brand{font-size:18px;font-weight:bold;color:#ffffff;margin-right:10px;}'
-            . '.navbar-sub{font-size:13px;color:#dbeafe;}'
+            . '.navbar-sub{font-size:13px;color:#adb5bd;}'
             . '.container{width:92%;max-width:760px;margin:0 auto;}'
             . '.card{background:#ffffff;border:1px solid #dee2e6;border-radius:6px;}'
             . '.card-header{background:#f1f5f9;border-bottom:1px solid #dee2e6;padding:10px 16px;font-weight:bold;font-size:15px;color:#212529;}'

@@ -97,20 +97,68 @@ final class CalDavClient
         ?string $username,
         ?string $password
     ): array {
+        return $this->discoverCalendarCollectionsDetailed($inputUrl, $username, $password)['collections'];
+    }
+
+    /**
+     * Discovers VEVENT-capable calendar collections and returns explicit validation diagnostics
+     * (authentication failures, network errors, invalid endpoints, or discovered collections).
+     *
+     * @return array{
+     *     ok: bool,
+     *     status: ?int,
+     *     error: ?string,
+     *     collections: array<int, array{url: string, display_name: string, ctag: ?string, color: ?string, is_birthday: bool}>
+     * }
+     */
+    public function discoverCalendarCollectionsDetailed(
+        string $inputUrl,
+        ?string $username,
+        ?string $password
+    ): array {
         $probe = $this->probeDavEndpoint($inputUrl, $username, $password);
 
+        if ($probe['status'] === 401 || $probe['status'] === 403) {
+            return [
+                'ok' => false,
+                'status' => $probe['status'],
+                'error' => $probe['error'] ?? ('认证失败（HTTP ' . $probe['status'] . '）：请检查 CalDAV 用户名或应用专用密码。'),
+                'collections' => [],
+            ];
+        }
+
+        if ($probe['status'] === null && $probe['error'] !== null) {
+            return [
+                'ok' => false,
+                'status' => null,
+                'error' => $probe['error'],
+                'collections' => [],
+            ];
+        }
+
         if ($probe['is_calendar']) {
-            return [[
-                'url' => $probe['effective_url'],
-                'display_name' => $probe['display_name'] ?: basename(rtrim((string) parse_url($probe['effective_url'], PHP_URL_PATH), '/')),
-                'ctag' => $probe['ctag'],
-                'color' => $probe['color'],
-                'is_birthday' => $this->isBirthdayCollectionUrl($probe['effective_url']),
-            ]];
+            $eff = $probe['effective_url'];
+            if (!str_ends_with($eff, '/')) {
+                $eff .= '/';
+            }
+            return [
+                'ok' => true,
+                'status' => $probe['status'] ?? 207,
+                'error' => null,
+                'collections' => [[
+                    'url' => $eff,
+                    'display_name' => $probe['display_name'] ?: rawurldecode(basename(rtrim((string) parse_url($eff, PHP_URL_PATH), '/'))),
+                    'ctag' => $probe['ctag'],
+                    'color' => $probe['color'],
+                    'is_birthday' => $this->isBirthdayCollectionUrl($eff),
+                ]],
+            ];
         }
 
         $homeUrl = $probe['calendar_home_url'];
         $principalUrl = $probe['principal_url'];
+        $lastStatus = $probe['status'];
+        $lastError = $probe['error'];
 
         // RFC 6764 fallback to /.well-known/caldav if initial URL didn't advertise principal or home
         if ($homeUrl === null && $principalUrl === null) {
@@ -120,17 +168,37 @@ final class CalDavClient
                 $wellKnown = $origin . '/.well-known/caldav';
                 if (rtrim($wellKnown, '/') !== rtrim($inputUrl, '/')) {
                     $wkProbe = $this->probeDavEndpoint($wellKnown, $username, $password);
+                    if ($wkProbe['status'] === 401 || $wkProbe['status'] === 403) {
+                        return [
+                            'ok' => false,
+                            'status' => $wkProbe['status'],
+                            'error' => $wkProbe['error'] ?? ('认证失败（HTTP ' . $wkProbe['status'] . '）：请检查 CalDAV 用户名或应用专用密码。'),
+                            'collections' => [],
+                        ];
+                    }
                     if ($wkProbe['is_calendar']) {
-                        return [[
-                            'url' => $wkProbe['effective_url'],
-                            'display_name' => $wkProbe['display_name'] ?: 'Calendar',
-                            'ctag' => $wkProbe['ctag'],
-                            'color' => $wkProbe['color'],
-                            'is_birthday' => $this->isBirthdayCollectionUrl($wkProbe['effective_url']),
-                        ]];
+                        $eff = $wkProbe['effective_url'];
+                        if (!str_ends_with($eff, '/')) {
+                            $eff .= '/';
+                        }
+                        return [
+                            'ok' => true,
+                            'status' => $wkProbe['status'] ?? 207,
+                            'error' => null,
+                            'collections' => [[
+                                'url' => $eff,
+                                'display_name' => $wkProbe['display_name'] ?: 'Calendar',
+                                'ctag' => $wkProbe['ctag'],
+                                'color' => $wkProbe['color'],
+                                'is_birthday' => $this->isBirthdayCollectionUrl($eff),
+                            ]],
+                        ];
                     }
                     $homeUrl = $wkProbe['calendar_home_url'];
                     $principalUrl = $wkProbe['principal_url'];
+                    if ($wkProbe['status'] !== null && $lastStatus === null) {
+                        $lastStatus = $wkProbe['status'];
+                    }
                 }
             }
         }
@@ -138,11 +206,31 @@ final class CalDavClient
         // Step 2: Principal -> calendar-home-set
         if ($homeUrl === null && $principalUrl !== null) {
             $pProbe = $this->probeDavEndpoint($principalUrl, $username, $password);
+            if ($pProbe['status'] === 401 || $pProbe['status'] === 403) {
+                return [
+                    'ok' => false,
+                    'status' => $pProbe['status'],
+                    'error' => $pProbe['error'] ?? ('认证失败（HTTP ' . $pProbe['status'] . '）：请检查 CalDAV 用户名或应用专用密码。'),
+                    'collections' => [],
+                ];
+            }
             $homeUrl = $pProbe['calendar_home_url'];
+            if ($pProbe['error'] !== null) {
+                $lastStatus = $pProbe['status'];
+                $lastError = $pProbe['error'];
+            }
         }
 
         if ($homeUrl === null) {
-            return [];
+            $msg = $lastError !== null
+                ? $lastError
+                : '未在该地址发现可用的 CalDAV 服务（未返回日历集合或 calendar-home-set），请确认 URL 是否为正确的 CalDAV 地址（例如 Nextcloud 的 /remote.php/dav）。';
+            return [
+                'ok' => false,
+                'status' => $lastStatus,
+                'error' => $msg,
+                'collections' => [],
+            ];
         }
 
         // Step 3: Enumerate calendar collections under calendar-home-set (Depth: 1)
@@ -174,23 +262,52 @@ XML;
 
         try {
             [$resp, $body] = $this->sendRequest('caldav.discover_home', 'PROPFIND', $homeUrl, $options, 'CalDAV home discovery failed');
-        } catch (RuntimeException) {
-            return [];
+        } catch (RuntimeException $e) {
+            return [
+                'ok' => false,
+                'status' => null,
+                'error' => '枚举 CalDAV 日历列表失败：' . $e->getMessage(),
+                'collections' => [],
+            ];
         }
 
-        if ($resp->getStatusCode() >= 400) {
-            return [];
+        $status = $resp->getStatusCode();
+        if ($status === 401 || $status === 403) {
+            return [
+                'ok' => false,
+                'status' => $status,
+                'error' => '认证失败（HTTP ' . $status . '）：请检查 CalDAV 用户名或应用专用密码。',
+                'collections' => [],
+            ];
+        }
+        if ($status >= 400) {
+            return [
+                'ok' => false,
+                'status' => $status,
+                'error' => '读取 CalDAV 日历目录失败（HTTP ' . $status . '）。',
+                'collections' => [],
+            ];
         }
 
         $effectiveHome = $this->effectiveUrl($homeUrl, $resp);
         $xml = $this->loadXml($body);
         if ($xml === null) {
-            return [];
+            return [
+                'ok' => false,
+                'status' => $status,
+                'error' => '服务器返回的 CalDAV 响应不是有效的 XML，请检查 URL 是否指向 CalDAV 接口。',
+                'collections' => [],
+            ];
         }
 
         $responses = $xml->xpath("//*[local-name()='response']");
         if (!is_array($responses)) {
-            return [];
+            return [
+                'ok' => false,
+                'status' => $status,
+                'error' => '连接成功，但服务器未返回任何日历项。',
+                'collections' => [],
+            ];
         }
 
         $found = [];
@@ -291,7 +408,21 @@ XML;
             return $score($a) <=> $score($b);
         });
 
-        return $found;
+        if ($found === []) {
+            return [
+                'ok' => false,
+                'status' => $status,
+                'error' => '连接和认证成功，但该账号下未找到支持日程（VEVENT）的日历。',
+                'collections' => [],
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'status' => $status,
+            'error' => null,
+            'collections' => $found,
+        ];
     }
 
     /**
@@ -680,7 +811,9 @@ XML;
      *     calendar_home_url: ?string,
      *     display_name: string,
      *     ctag: ?string,
-     *     color: ?string
+     *     color: ?string,
+     *     status: ?int,
+     *     error: ?string
      * }
      */
     private function probeDavEndpoint(string $url, ?string $username, ?string $password): array
@@ -693,6 +826,8 @@ XML;
             'display_name' => '',
             'ctag' => null,
             'color' => null,
+            'status' => null,
+            'error' => null,
         ];
 
         $xmlBody = <<<XML
@@ -724,11 +859,17 @@ XML;
 
         try {
             [$resp, $body] = $this->sendRequest('caldav.discover_probe', 'PROPFIND', $url, $options, 'CalDAV probe failed');
-        } catch (RuntimeException) {
+        } catch (RuntimeException $e) {
+            $empty['error'] = '无法连接 CalDAV 服务器：' . $e->getMessage();
             return $empty;
         }
 
-        if ($resp->getStatusCode() >= 400) {
+        $status = $resp->getStatusCode();
+        $empty['status'] = $status;
+        if ($status >= 400) {
+            $empty['error'] = ($status === 401 || $status === 403)
+                ? '认证失败（HTTP ' . $status . '）：请检查 CalDAV 用户名或应用专用密码。'
+                : 'CalDAV 服务器返回 HTTP ' . $status . '。';
             return $empty;
         }
 

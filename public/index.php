@@ -84,6 +84,8 @@ try {
     $router->get('/pair/{token}', [$webUi, 'pairView']);
     $router->post('/pair/{token}/confirm', [$webUi, 'pairConfirm']);
     $router->post('/upstreams', [$webUi, 'createUpstream']);
+    $router->post('/upstreams/discover', [$webUi, 'discoverUpstreams']);
+    $router->post('/upstreams/batch', [$webUi, 'createUpstreamsBatch']);
     $router->post('/upstreams/{id}/sync', [$webUi, 'syncUpstream']);
     $router->post('/upstreams/{id}/delete', [$webUi, 'deleteUpstream']);
     $router->post('/upstreams/{id}/default', [$webUi, 'setDefaultUpstream']);

@@ -114,6 +114,21 @@ final class UpstreamSyncService
     }
 
     /**
+     * Discovers CalDAV calendar collections with explicit credential/network error diagnostics for WebUI.
+     *
+     * @return array{
+     *     ok: bool,
+     *     status: ?int,
+     *     error: ?string,
+     *     collections: array<int, array{url: string, display_name: string, ctag: ?string, color: ?string, is_birthday: bool}>
+     * }
+     */
+    public function discoverCalDavCollectionsDetailed(string $url, ?string $username, ?string $password): array
+    {
+        return $this->calDavClient->discoverCalendarCollectionsDetailed($url, $username, $password);
+    }
+
+    /**
      * Ensures a CalDAV upstream's stored URL points to an actual calendar collection
      * (running RFC 4791 discovery and persisting the resolved URL if it was a DAV root/home/principal).
      *

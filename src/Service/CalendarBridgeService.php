@@ -490,7 +490,8 @@ final class CalendarBridgeService
         $password = $this->decryptUpstreamPassword($upstream);
         $collectionUrl = $this->resolveWritableCollectionUrl($upstream, $username, $password);
 
-        $uid = $this->icsConverter->extractPrimaryUid($rawIcs, $resourceId);
+        $sanitizedIcs = $this->icsConverter->sanitizeVitaIcsForUpstream($rawIcs);
+        $uid = $this->icsConverter->extractPrimaryUid($sanitizedIcs, $resourceId);
         $cached = $this->syncService->findCachedEvent($upstreamId, $resourceId, $uid);
         $existed = $cached !== null;
 
@@ -498,8 +499,8 @@ final class CalendarBridgeService
             ? (string) $cached['caldav_href']
             : (rtrim($collectionUrl, '/') . '/' . rawurlencode($resourceId) . '.ics');
 
-        $putResult = $this->calDavClient->putEvent($resourceUrl, $rawIcs, $username, $password, $ifMatch);
-        $etag = $this->normalizeQuotedEtag($putResult['etag'], $rawIcs);
+        $putResult = $this->calDavClient->putEvent($resourceUrl, $sanitizedIcs, $username, $password, $ifMatch);
+        $etag = $this->normalizeQuotedEtag($putResult['etag'], $sanitizedIcs);
 
         $this->syncService->upsertCachedCalDavEvent(
             $upstreamId,
@@ -508,7 +509,7 @@ final class CalendarBridgeService
             $uid,
             $putResult['href'],
             $etag,
-            $rawIcs
+            $sanitizedIcs
         );
 
         return [
