@@ -499,7 +499,21 @@ final class CalendarBridgeService
             ? (string) $cached['caldav_href']
             : (rtrim($collectionUrl, '/') . '/' . rawurlencode($resourceId) . '.ics');
 
-        $putResult = $this->calDavClient->putEvent($resourceUrl, $sanitizedIcs, $username, $password, $ifMatch);
+        $upstreamIfMatch = null;
+        if ($ifMatch !== null && $ifMatch !== '') {
+            $normalizedIncoming = $this->normalizeQuotedEtag($ifMatch, $ifMatch);
+            if ($cached !== null) {
+                $cachedRawEtag = $this->normalizeQuotedEtag((string) ($cached['etag'] ?? ''), (string) ($cached['raw_ics'] ?? ''));
+                $expectedVitaEtag = self::toVitaNumericEtag($cachedRawEtag, (string) ($cached['raw_ics'] ?? ''));
+                if ($normalizedIncoming === $expectedVitaEtag || $normalizedIncoming === $cachedRawEtag) {
+                    $upstreamIfMatch = !empty($cached['etag']) ? (string) $cached['etag'] : null;
+                } else {
+                    throw new RuntimeException('CalDAV PUT returned HTTP 412');
+                }
+            }
+        }
+
+        $putResult = $this->calDavClient->putEvent($resourceUrl, $sanitizedIcs, $username, $password, $upstreamIfMatch);
         $etag = $this->normalizeQuotedEtag($putResult['etag'], $sanitizedIcs);
 
         $this->syncService->upsertCachedCalDavEvent(
@@ -607,6 +621,32 @@ final class CalendarBridgeService
         } catch (\Throwable) {
             return true;
         }
+    }
+
+    /**
+     * Converts any upstream CalDAV/ICS ETag (e.g. 32/40-char hex MD5/SHA-1) into a
+     * deterministic Google CalDAV v2 style 11-digit decimal ETag (e.g. "63796946538").
+     *
+     * PS Vita Calendar (SceCalendar) expects numeric Google ETags: hex ETags starting
+     * with 1-9 trigger endless multiget re-fetches / event drops, and long hex strings
+     * do not match Google's 11-digit format.
+     */
+    public static function toVitaNumericEtag(string $etag, string $fallbackSeed = ''): string
+    {
+        $trimmed = trim($etag);
+        if (str_starts_with($trimmed, 'W/')) {
+            $trimmed = substr($trimmed, 2);
+        }
+        $inner = trim($trimmed, "\" \t\r\n");
+
+        if ($inner !== '' && preg_match('/^[1-9]\d{0,17}$/', $inner) === 1) {
+            return '"' . $inner . '"';
+        }
+
+        $seed = $inner !== '' ? $inner : $fallbackSeed;
+        $hashSlice = hexdec(substr(sha1($seed), 0, 10));
+        $num = 63000000001 + ((int) $hashSlice % 999999999);
+        return '"' . $num . '"';
     }
 
     private function normalizeQuotedEtag(string $etag, string $fallbackSeed): string

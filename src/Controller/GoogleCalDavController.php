@@ -267,7 +267,7 @@ final class GoogleCalDavController
         }
 
         return Response::ical($resource['ics'], 200, [
-            'ETag' => $resource['etag'],
+            'ETag' => CalendarBridgeService::toVitaNumericEtag($resource['etag'], $resource['ics']),
         ]);
     }
 
@@ -314,7 +314,7 @@ final class GoogleCalDavController
         }
 
         $headers = [
-            'ETag' => $result['etag'],
+            'ETag' => CalendarBridgeService::toVitaNumericEtag($result['etag'], $result['resource_id']),
         ];
         if ($result['created']) {
             $headers['Location'] = $collection['href'] . rawurlencode($result['resource_id']) . '.ics';
@@ -706,7 +706,7 @@ final class GoogleCalDavController
     {
         $props = [
             'resourcetype' => '<D:resourcetype/>',
-            'getetag' => '<D:getetag>' . $this->x($res['etag']) . '</D:getetag>',
+            'getetag' => '<D:getetag>' . $this->x(CalendarBridgeService::toVitaNumericEtag($res['etag'], $res['ics'])) . '</D:getetag>',
             'getcontenttype' => '<D:getcontenttype>text/calendar; charset=utf-8; component=VEVENT</D:getcontenttype>',
         ];
 
