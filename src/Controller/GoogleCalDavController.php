@@ -307,6 +307,9 @@ final class GoogleCalDavController
             if ($e instanceof RuntimeException && $e->getMessage() === 'READ_ONLY_UPSTREAM') {
                 return Response::davError(403, '<D:need-privileges/>');
             }
+            if ($e instanceof RuntimeException && str_contains($e->getMessage(), 'HTTP 412')) {
+                return Response::davError(412);
+            }
             return $this->upstreamFailure('caldav.put_event', $e, $collection);
         }
 
@@ -479,8 +482,9 @@ final class GoogleCalDavController
                 continue;
             }
 
+            $canonicalHref = $collection['href'] . rawurlencode($res['resource_id']) . '.ics';
             $itemProps = $this->buildEventResourceProps($res, $wantsData);
-            $responsesXml .= $this->renderPropfindResponse($req['href'], $itemProps, $requested);
+            $responsesXml .= $this->renderPropfindResponse($canonicalHref, $itemProps, $requested);
         }
 
         return $this->multiStatus($responsesXml);
@@ -1030,6 +1034,6 @@ final class GoogleCalDavController
 
     private function x(string $value): string
     {
-        return htmlspecialchars($value, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        return htmlspecialchars($value, ENT_XML1 | ENT_NOQUOTES, 'UTF-8');
     }
 }

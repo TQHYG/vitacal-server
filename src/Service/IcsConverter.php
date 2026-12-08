@@ -508,6 +508,10 @@ final class IcsConverter
             return $rawIcs;
         }
 
+        if (!isset($vcal->CALSCALE) || trim((string) $vcal->CALSCALE) === '') {
+            $vcal->CALSCALE = 'GREGORIAN';
+        }
+
         // 1. Normalize Sony numeric-only VTIMEZONE TZIDs (e.g. "101" -> "Etc/GMT-8")
         /** @var array<string, string> $tzIdMap */
         $tzIdMap = [];
@@ -671,9 +675,27 @@ final class IcsConverter
                     }
                 }
 
-                // Ensure DTSTAMP exists in UTC
+                // Ensure DTSTAMP exists in UTC and populate Google CalDAV v2 baseline fields if absent
                 if (!isset($vevent->DTSTAMP) || trim((string) $vevent->DTSTAMP) === '') {
                     $vevent->DTSTAMP = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+                }
+                try {
+                    $stampDt = $vevent->DTSTAMP->getDateTime()->setTimezone(new DateTimeZone('UTC'));
+                } catch (\Throwable) {
+                    $stampDt = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+                    $vevent->DTSTAMP = $stampDt;
+                }
+                if (!isset($vevent->CREATED) || trim((string) $vevent->CREATED) === '') {
+                    $vevent->CREATED = $stampDt;
+                }
+                if (!isset($vevent->{'LAST-MODIFIED'}) || trim((string) $vevent->{'LAST-MODIFIED'}) === '') {
+                    $vevent->{'LAST-MODIFIED'} = $stampDt;
+                }
+                if (!isset($vevent->STATUS) || trim((string) $vevent->STATUS) === '') {
+                    $vevent->STATUS = 'CONFIRMED';
+                }
+                if (!isset($vevent->TRANSP) || trim((string) $vevent->TRANSP) === '') {
+                    $vevent->TRANSP = $isAllDayEvent ? 'TRANSPARENT' : 'OPAQUE';
                 }
             }
         }
