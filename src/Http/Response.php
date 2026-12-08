@@ -142,8 +142,15 @@ final class Response
     public function send(): void
     {
         http_response_code($this->status);
+        $hasContentLength = false;
         foreach ($this->headers as $name => $value) {
+            if (strcasecmp($name, 'Content-Length') === 0) {
+                $hasContentLength = true;
+            }
             header($name . ': ' . $value);
+        }
+        if (!$hasContentLength && $this->status !== 204 && $this->status !== 304) {
+            header('Content-Length: ' . strlen($this->body));
         }
         echo $this->body;
     }
