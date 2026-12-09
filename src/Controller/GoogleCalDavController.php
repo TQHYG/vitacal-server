@@ -482,9 +482,10 @@ final class GoogleCalDavController
                 continue;
             }
 
-            $canonicalHref = $collection['href'] . rawurlencode($res['resource_id']) . '.ics';
+            // Echo client-requested href verbatim so PS Vita edit multiget (literal '@') matches 1:1
+            $echoHref = $req['href'] !== '' ? $req['href'] : ($collection['href'] . rawurlencode($res['resource_id']) . '.ics');
             $itemProps = $this->buildEventResourceProps($res, $wantsData);
-            $responsesXml .= $this->renderPropfindResponse($canonicalHref, $itemProps, $requested);
+            $responsesXml .= $this->renderPropfindResponse($echoHref, $itemProps, $requested);
         }
 
         return $this->multiStatus($responsesXml);
@@ -711,7 +712,10 @@ final class GoogleCalDavController
         ];
 
         if ($includeData) {
-            $props['calendar-data'] = '<caldav:calendar-data>' . $this->x($res['ics']) . '</caldav:calendar-data>';
+            // Normalize embedded iCalendar XML text to LF-only without trailing newline (XML 1.0 §2.11);
+            // prevents PS Vita Calendar edit-merge parser from crashing on CRLF/trailing newlines.
+            $xmlSafeIcs = trim(str_replace(["\r\n", "\r"], "\n", $res['ics']));
+            $props['calendar-data'] = '<caldav:calendar-data>' . $this->x($xmlSafeIcs) . '</caldav:calendar-data>';
         }
 
         return $props;

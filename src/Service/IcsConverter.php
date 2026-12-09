@@ -488,7 +488,7 @@ final class IcsConverter
      * Fixes verified against real PS Vita hardware captures:
      * 1. All-day DTSTART/DTEND/RECURRENCE-ID/EXDATE/RDATE written as `DTSTART;TZID=101:20261207`
      *    (8-digit DATE with TZID and missing VALUE=DATE -> strips TZID, sets VALUE=DATE).
-     * 2. Empty or invalid `URL:` property -> removed.
+     * 2. Empty or invalid `URL:` and empty date/recurrence properties (`EXDATE:`, `RDATE:`, `RECURRENCE-ID:`, `RRULE:`) -> removed.
      * 3. Sony proprietary `X-SCE-*` properties (e.g. `X-SCE-ATTENDEE`, `X-SCE-TITLE-ID`) -> preserved per RFC 5545 §3.8.8.2 (only empty parameterless ones removed).
      * 4. `VALARM` with `ACTION:DISPLAY` and empty `DESCRIPTION:` -> populated with event SUMMARY / "Reminder".
      * 5. Numeric-only Sony `TZID` (e.g. `TZID:101`) -> normalized to standard IANA `Etc/GMT±N` (or `Etc/UTC`)
@@ -553,6 +553,12 @@ final class IcsConverter
                     if ($propName === 'URL') {
                         $val = trim((string) $child);
                         if ($val === '' || preg_match('#^[a-z][a-z0-9+.-]*://#i', $val) !== 1) {
+                            $toRemove[] = $child;
+                        }
+                        continue;
+                    }
+                    if (in_array($propName, ['EXDATE', 'RDATE', 'RECURRENCE-ID', 'RRULE'], true)) {
+                        if (trim((string) $child) === '') {
                             $toRemove[] = $child;
                         }
                     }
