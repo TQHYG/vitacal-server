@@ -489,7 +489,7 @@ final class IcsConverter
      * 1. All-day DTSTART/DTEND/RECURRENCE-ID/EXDATE/RDATE written as `DTSTART;TZID=101:20261207`
      *    (8-digit DATE with TZID and missing VALUE=DATE -> strips TZID, sets VALUE=DATE).
      * 2. Empty or invalid `URL:` property -> removed.
-     * 3. Sony proprietary `X-SCE-*` properties (e.g. `X-SCE-ATTENDEE;X-ONLINEID=...`) -> stripped.
+     * 3. Sony proprietary `X-SCE-*` properties (e.g. `X-SCE-ATTENDEE`, `X-SCE-TITLE-ID`) -> preserved per RFC 5545 §3.8.8.2 (only empty parameterless ones removed).
      * 4. `VALARM` with `ACTION:DISPLAY` and empty `DESCRIPTION:` -> populated with event SUMMARY / "Reminder".
      * 5. Numeric-only Sony `TZID` (e.g. `TZID:101`) -> normalized to standard IANA `Etc/GMT±N` (or `Etc/UTC`)
      *    when fixed-offset, and unreferenced `VTIMEZONE` components are pruned (e.g. for all-day events).
@@ -537,7 +537,7 @@ final class IcsConverter
                     continue;
                 }
 
-                // Strip PS Vita proprietary X-SCE-* properties and empty/invalid URL
+                // Preserve valid PS Vita X-SCE-* properties (RFC 5545 §3.8.8.2) and strip empty/invalid URL
                 $toRemove = [];
                 foreach ($vevent->children() as $child) {
                     if (!$child instanceof \Sabre\VObject\Property) {
@@ -545,7 +545,9 @@ final class IcsConverter
                     }
                     $propName = strtoupper($child->name);
                     if (str_starts_with($propName, 'X-SCE-')) {
-                        $toRemove[] = $child;
+                        if (trim((string) $child) === '' && count($child->parameters()) === 0) {
+                            $toRemove[] = $child;
+                        }
                         continue;
                     }
                     if ($propName === 'URL') {
